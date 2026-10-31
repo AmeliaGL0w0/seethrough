@@ -238,6 +238,31 @@ def port_mod(doc):
             dependency["downloadIfMissing"] = RELEASES[dep_id]
     return doc
 
+def port_hook_api(hpp_text: str, cpp_text: str):
+    hpp_text = replace_once(
+        hpp_text,
+        '#include "beatsaber-hook/shared/utils/hooking.hpp"',
+        '#include "beatsaber-hook/shared/hooking.hpp"',
+        'beatsaber-hook 9 hooking header',
+    )
+    hpp_text = replace_once(
+        hpp_text,
+        '#include "beatsaber-hook/shared/utils/il2cpp-functions.hpp"',
+        '#include "beatsaber-hook/shared/api.hpp"',
+        'beatsaber-hook 9 IL2CPP API',
+    )
+    hpp_text = hpp_text.replace(
+        '#include "beatsaber-hook/shared/utils/logging.hpp"\n',
+        ''
+    )
+    cpp_text = replace_once(
+        cpp_text,
+        'il2cpp_functions::Init();',
+        'i2c::functions::initialize();',
+        'beatsaber-hook 9 initialization',
+    )
+    return hpp_text, cpp_text
+
 def port_cmake_standard(text: str) -> str:
     # beatsaber-hook 9 requires C++23 features such as std::expected.
     text = replace_once(
@@ -272,6 +297,7 @@ def main():
     # All transformations and checks are performed *before* any files are saved.
     main_txt = port_source(paths["main"].read_text(encoding="utf-8"))
     hpp_txt, main_txt = migrate_config(paths["main_hpp"].read_text(encoding="utf-8"), main_txt)
+    hpp_txt, main_txt = port_hook_api(hpp_txt, main_txt)
     qpm = port_qpm(json.loads(paths["qpm"].read_text(encoding="utf-8")))
     mod = port_mod(json.loads(paths["mod"].read_text(encoding="utf-8")))
     template = json.loads(paths["template"].read_text(encoding="utf-8"))
