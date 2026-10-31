@@ -220,22 +220,24 @@ def port_qpm(doc):
         dep_id = dependency["id"]
         if dep_id in VERSIONS:
             dependency["versionRange"] = VERSIONS[dep_id]
+
     if not any(dep["id"] == "config-utils" for dep in deps):
         deps.append({"id": "config-utils", "versionRange": "^3.0.0", "additionalData": {}})
+
     for package, version in {
         "reflectcpp": "^0.25.0",
         "flamingo": "^1.2.1",
     }.items():
-    if not any(dep["id"] == package for dep in deps):
-        deps.append({
-            "id": package,
-            "versionRange": version,
-            "additionalData": {}
-        })
+        if not any(dep["id"] == package for dep in deps):
+            deps.append({
+                "id": package,
+                "versionRange": version,
+                "additionalData": {}
+            })
+
     doc["info"]["version"] = "0.2.0"
     doc["workspace"]["ndk"] = "^29.0.14206865"
     return doc
-
 
 def port_mod(doc):
     doc["version"] = "0.2.0"
