@@ -138,12 +138,90 @@ def port_source(text: str) -> str:
     return text
 
 
+
+# beatsaber-hook 9 no longer has the old Configuration class.
+# Use config-utils v3, keeping the same keys for existing config JSON files.
+CONFIG_HEADER = '''#pragma once
+#include "config-utils/shared/config-utils.hpp"
+
+// Preserve JSON keys from the original Transparency configuration.
+DECLARE_CONFIG(ModConfig) {
+    CONFIG_VALUE(Enabled, bool, "enabled", true);
+    CONFIG_VALUE(Opacity, float, "opacity", 0.30f);
+    CONFIG_VALUE(Brightness, float, "brightness", -0.20f);
+    CONFIG_VALUE(Contrast, float, "contrast", 0.45f);
+    CONFIG_VALUE(Saturation, float, "saturation", -0.50f);
+};
+'''
+CONFIG_FUNCS = '''bool ReadEnabledConfig() {
+    return getModConfig().Enabled.GetValue();
+}
+
+float ReadFloatConfig(std::string_view key, float fallback, float minValue, float maxValue) {
+    float value = fallback;
+    if (key == kOpacityConfigKey) value = getModConfig().Opacity.GetValue();
+    else if (key == kBrightnessConfigKey) value = getModConfig().Brightness.GetValue();
+    else if (key == kContrastConfigKey) value = getModConfig().Contrast.GetValue();
+    else if (key == kSaturationConfigKey) value = getModConfig().Saturation.GetValue();
+    return std::clamp(value, minValue, maxValue);
+}
+
+void WriteEnabledConfig(bool value) {
+    getModConfig().Enabled.SetValue(value);
+}
+
+void WriteFloatConfig(std::string_view key, float value) {
+    if (key == kOpacityConfigKey) getModConfig().Opacity.SetValue(value);
+    else if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
+    else if (key == kContrastConfigKey) getModConfig().Contrast.SetValue(value);
+    else if (key == kSaturationConfigKey) getModConfig().Saturation.SetValue(value);
+}
+
+'''
+
+
+def sub_once_regex(text: str, pattern: str, replacement: str, label: str) -> str:
+    # Accept an already-migrated tree for developer convenience.
+    edited, n = re.subn(pattern, lambda m: replacement, text, flags=re.MULTILINE | re.DOTALL)
+    if n != 1:
+        raise ValueError(f"{label}: expected one match, found {n}")
+    return edited
+
+
+def migrate_config(hpp_text: str, cpp_text: str):
+    hpp_text = sub_once_regex(
+        hpp_text,
+        r'^#include "beatsaber-hook/shared/config/config-utils\.hpp"$',
+        '#include "modconfig.hpp"', 'legacy config include'
+    )
+    hpp_text = sub_once_regex(
+        hpp_text, r'^Configuration\s*&getConfig\(\);[ \t]*\n?', '', 'legacy config declaration'
+    )
+    cpp_text = sub_once_regex(
+        cpp_text,
+        r'^bool ReadEnabledConfig\(\)\s*\{.*?(?=^template <typename T> bool HasComponentInParent)',
+        CONFIG_FUNCS, 'legacy config read/write methods'
+    )
+    cpp_text = sub_once_regex(
+        cpp_text,
+        r'^Configuration\s*&getConfig\(\)\s*\{.*?(?=^// Called at the early stages)',
+        '', 'legacy config initialization'
+    )
+    cpp_text = sub_once_regex(
+        cpp_text, r'getConfig\(\)\.Load\(\);', 'getModConfig().Init(modInfo);', 'setup config load'
+    )
+    if re.search(r'\b(getConfig|Configuration)\b', cpp_text + hpp_text):
+        raise ValueError('legacy Configuration references remain')
+    return hpp_text, cpp_text
+
 def port_qpm(doc):
     deps = doc["dependencies"]
     for dependency in deps:
         dep_id = dependency["id"]
         if dep_id in VERSIONS:
             dependency["versionRange"] = VERSIONS[dep_id]
+    if not any(dep["id"] == "config-utils" for dep in deps):
+        deps.append({"id": "config-utils", "versionRange": "^3.0.0", "additionalData": {}})
     doc["info"]["version"] = "0.2.0"
     doc["workspace"]["ndk"] = "^29.0.14206865"
     return doc
@@ -168,6 +246,7 @@ def main():
     repo = args.repository.expanduser().resolve()
     paths = {
         "main": repo / "src/main.cpp",
+        "main_hpp": repo / "include/main.hpp",
         "qpm": repo / "qpm.json",
         "cmake": repo / "cmake/targets/quest.cmake",
         "mod": repo / "mod.json",
@@ -179,6 +258,7 @@ def main():
 
     # All transformations and checks are performed *before* any files are saved.
     main_txt = port_source(paths["main"].read_text(encoding="utf-8"))
+    hpp_txt, main_txt = migrate_config(paths["main_hpp"].read_text(encoding="utf-8"), main_txt)
     qpm = port_qpm(json.loads(paths["qpm"].read_text(encoding="utf-8")))
     mod = port_mod(json.loads(paths["mod"].read_text(encoding="utf-8")))
     template = json.loads(paths["template"].read_text(encoding="utf-8"))
@@ -192,7 +272,15 @@ def main():
         "Unity 6 compile definitions",
     )
 
+    modcfg_path = repo / "include/modconfig.hpp"
+    if modcfg_path.exists() and modcfg_path.read_text(encoding="utf-8") != CONFIG_HEADER:
+        raise ValueError("include/modconfig.hpp exists with different content")
+
     save(paths["main"], main_txt)
+    save(paths["main_hpp"], hpp_txt)
+    if not modcfg_path.exists():
+        modcfg_path.write_text(CONFIG_HEADER, encoding="utf-8")
+        print(f"created: {modcfg_path}")
     save(paths["qpm"], json.dumps(qpm, indent=2, ensure_ascii=False) + "\n")
     save(paths["mod"], json.dumps(mod, indent=2, ensure_ascii=False) + "\n")
     save(paths["template"], json.dumps(template, indent=2, ensure_ascii=False) + "\n")
