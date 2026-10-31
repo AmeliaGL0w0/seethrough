@@ -27,7 +27,7 @@ jobs:
           python3 apply_port.py upstream 2>&1 | tee apply-patch.log
 
       - name: Prepare Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       - name: Install Android NDK r29
         shell: bash
