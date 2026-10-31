@@ -238,6 +238,18 @@ def port_mod(doc):
             dependency["downloadIfMissing"] = RELEASES[dep_id]
     return doc
 
+def port_cmake_standard(text: str) -> str:
+    # beatsaber-hook 9 requires C++23 features such as std::expected.
+    text = replace_once(
+        text, "set(CMAKE_CXX_STANDARD 20)", "set(CMAKE_CXX_STANDARD 23)",
+        "C++23 standard for beatsaber-hook 9",
+    )
+    text = replace_once(
+        text, "set(CMAKE_CXX_STANDARD_REQUIRED 20)",
+        "set(CMAKE_CXX_STANDARD_REQUIRED ON)",
+        "require selected C++ standard",
+    )
+    return text
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -249,6 +261,7 @@ def main():
         "main_hpp": repo / "include/main.hpp",
         "qpm": repo / "qpm.json",
         "cmake": repo / "cmake/targets/quest.cmake",
+        "cmake_root": repo / "CMakeLists.txt",
         "mod": repo / "mod.json",
         "template": repo / "mod.template.json",
     }
@@ -264,6 +277,7 @@ def main():
     template = json.loads(paths["template"].read_text(encoding="utf-8"))
     template["version"] = "0.2.0"
     template["packageVersion"] = GAME_VERSION
+    cmake_root = port_cmake_standard(paths["cmake_root"].read_text(encoding="utf-8"))
     cmake = paths["cmake"].read_text(encoding="utf-8")
     cmake = replace_once(
         cmake,
@@ -285,6 +299,7 @@ def main():
     save(paths["mod"], json.dumps(mod, indent=2, ensure_ascii=False) + "\n")
     save(paths["template"], json.dumps(template, indent=2, ensure_ascii=False) + "\n")
     save(paths["cmake"], cmake)
+    save(paths["cmake_root"], cmake_root)
 
     lockfile = repo / "qpm.shared.json"
     if lockfile.exists():
