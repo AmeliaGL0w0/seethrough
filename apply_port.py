@@ -238,7 +238,13 @@ def port_mod(doc):
             dependency["downloadIfMissing"] = RELEASES[dep_id]
     return doc
 
+
+
 def port_hook_api(hpp_text: str, cpp_text: str):
+    """Update the legacy beatsaber-hook 7 headers and IL2CPP initialization for v9.
+
+    These names are verified against the new beatsaber-hook shared sources.
+    """
     hpp_text = replace_once(
         hpp_text,
         '#include "beatsaber-hook/shared/utils/hooking.hpp"',
@@ -251,10 +257,9 @@ def port_hook_api(hpp_text: str, cpp_text: str):
         '#include "beatsaber-hook/shared/api.hpp"',
         'beatsaber-hook 9 IL2CPP API',
     )
-    hpp_text = hpp_text.replace(
-        '#include "beatsaber-hook/shared/utils/logging.hpp"\n',
-        ''
-    )
+    # Transparency already uses PaperLogger; it has no need for the removed
+    # beatsaber-hook logging header.
+    hpp_text = hpp_text.replace('#include "beatsaber-hook/shared/utils/logging.hpp"\n', '')
     cpp_text = replace_once(
         cpp_text,
         'il2cpp_functions::Init();',
@@ -262,6 +267,25 @@ def port_hook_api(hpp_text: str, cpp_text: str):
         'beatsaber-hook 9 initialization',
     )
     return hpp_text, cpp_text
+
+
+def port_ovr_overlay_lifecycle(cpp_text: str) -> str:
+    """OVROverlay::LateUpdate is absent from 1.45.3 CORDL bindings.
+
+    Avoid manually invoking that obsolete entry point. Keep the separate
+    OVRPassthroughLayer::LateUpdate and explicit SubmitLayer logic intact.
+    """
+    call = re.compile(r"(?m)^[ \t]*overlay->LateUpdate\(\);[ \t]*\n")
+    occurrences = len(call.findall(cpp_text))
+    if occurrences == 0:
+        return cpp_text  # already ported
+    if occurrences != 3:
+        raise ValueError(
+            f"OVROverlay LateUpdate removal: expected 3 calls, found {occurrences}; "
+            "source structure may have changed"
+        )
+    return call.sub('', cpp_text)
+
 
 def port_cmake_standard(text: str) -> str:
     # beatsaber-hook 9 requires C++23 features such as std::expected.
@@ -275,6 +299,7 @@ def port_cmake_standard(text: str) -> str:
         "require selected C++ standard",
     )
     return text
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -298,6 +323,7 @@ def main():
     main_txt = port_source(paths["main"].read_text(encoding="utf-8"))
     hpp_txt, main_txt = migrate_config(paths["main_hpp"].read_text(encoding="utf-8"), main_txt)
     hpp_txt, main_txt = port_hook_api(hpp_txt, main_txt)
+    main_txt = port_ovr_overlay_lifecycle(main_txt)
     qpm = port_qpm(json.loads(paths["qpm"].read_text(encoding="utf-8")))
     mod = port_mod(json.loads(paths["mod"].read_text(encoding="utf-8")))
     template = json.loads(paths["template"].read_text(encoding="utf-8"))
