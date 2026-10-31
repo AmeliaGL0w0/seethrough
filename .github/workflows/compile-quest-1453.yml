@@ -16,8 +16,15 @@ jobs:
       - name: Check out upstream Transparency source
         run: git clone --depth 1 https://github.com/Lazycoder744/Transparency.git upstream
 
+      - name: Test port patcher (offline regression tests)
+        run: python3 -m unittest discover -s tests -v
+
       - name: Apply 1.45.3 patch
-        run: python3 apply_port.py upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Upstream commit: $(git -C upstream rev-parse HEAD)"
+          python3 apply_port.py upstream 2>&1 | tee apply-patch.log
 
       - name: Prepare Android SDK
         uses: android-actions/setup-android@v3
@@ -67,6 +74,7 @@ jobs:
         with:
           name: transparency-build-logs
           path: |
+            apply-patch.log
             qpm-restore.log
             qpm-build.log
           if-no-files-found: ignore

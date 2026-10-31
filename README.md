@@ -37,3 +37,24 @@ Original project license: MIT. The script is provided under MIT terms as well.
 ## Real compilation attempt and remote build alternative
 
 See `BUILD-ATTEMPT.txt` for the actual local build attempt. It was blocked by missing QPM/Android NDK and network DNS restrictions, **not by compiler diagnostics**. See `GITHUB-ACTIONS.md` and `.github/workflows/compile-quest-1453.yml` for an untested remote build workflow that attempts a real compilation in GitHub Actions and uploads logs on failure.
+
+
+## v2 patcher (fix for `removed OVRManager alpha API: ... got 0`)
+
+The first version assumed that an entire multiline C++ block was byte-for-byte
+identical to a hardcoded string. The currently published function still uses the
+old eye-FOV API, but this text comparison failed during the **patch step**.
+
+`apply_port.py` v2 replaces the uniquely identified
+`SetOvrManagerPassthroughEnabled()` function, keeping its 1.45.3 passthrough
+request logic without the removed eye-FOV API. It checks that expected markers
+are present and leaves the files untouched if validation fails. This is **not**
+a claim that the resulting mod compiles or works at runtime.
+
+The GitHub Actions workflow now runs five local regression tests before patching
+and uploads the patch, dependency, and compilation logs where available.
+
+To update a repository that contains the old port scripts, replace **both**
+`apply_port.py` and `.github/workflows/compile-quest-1453.yml` from this archive
+(and add `tests/test_port.py`), commit them, and rerun the GitHub Actions job.
+You do not need to modify the cloned `upstream/` folder manually.
