@@ -43,11 +43,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ninja-build cmake
           command -v pwsh
-
-      - name: Setup Rust for QPM CLI
+ 
+      - name: Update Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.90.0
 
       - name: Install QPM CLI v1.5.12
         run: |
