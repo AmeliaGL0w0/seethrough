@@ -60,6 +60,15 @@ jobs:
           set -o pipefail
           qpm restore 2>&1 | tee ../qpm-restore.log
 
+      - name: Inspect restored headers
+        working-directory: upstream
+        shell: bash
+        run: |
+          echo "Relevant dependency headers:"
+          find extern/includes -type f \
+            \( -name 'config-utils.hpp' -o -name 'hooking.hpp' \) \
+            -print
+
       - name: Compile and package QMOD
         working-directory: upstream
         shell: bash
