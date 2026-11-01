@@ -2,7 +2,7 @@
 
 A Passthrough mod for the Quest Standalone version. Let's you toggle passthrough in the main menu and gameplay
 
-## v0.2.5: menu lifecycle / delayed overlay retry
+## v0.2.6: menu lifecycle / delayed overlay retry
 
 The previous version only entered the menu when
 `MainMenuViewController::DidActivate` fired (the Solo / Multiplayer /

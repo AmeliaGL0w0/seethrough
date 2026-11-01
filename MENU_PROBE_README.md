@@ -1,4 +1,4 @@
-# SeeThrough v0.2.5 menu lifecycle diagnostics
+# SeeThrough v0.2.6 menu lifecycle diagnostics
 
 The previous v0.2.3/v0.2.4 diagnostics are retained.
 
