@@ -573,7 +573,7 @@ void HideGameplayTrackLaneRings() {
     ++active;
     bool tracked = false;
     for (auto existing : hiddenSceneObjects) {
-      if (existing && existing.operator->() == go) {
+      if (existing && existing.operator->() == static_cast<::UnityEngine::GameObject*>(go)) {
         tracked = true;
         break;
       }
