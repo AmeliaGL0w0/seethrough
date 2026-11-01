@@ -40,9 +40,9 @@
 
 // A small persistent Unity component retries underlay creation/submission in
 // menus, where StandardLevelGameplayManager::Update never runs.
-DECLARE_CLASS_CODEGEN(SeeThroughRuntime, MenuTicker, ::UnityEngine::MonoBehaviour,
+DECLARE_CLASS_CODEGEN(SeeThroughRuntime, MenuTicker, ::UnityEngine::MonoBehaviour) {
     DECLARE_INSTANCE_METHOD(void, Update);
-)
+};
 DEFINE_TYPE(SeeThroughRuntime, MenuTicker);
 
 static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
@@ -1043,7 +1043,7 @@ bool IsActualMenuSceneLoaded() {
 
 void EnsureMenuTicker() {
   if (menuTickerObject) return;
-  auto gameObject = ::UnityEngine::GameObject::New_ctor("SeeThroughMenuTicker");
+  auto gameObject = ::UnityEngine::GameObject::New_ctor(::StringW("SeeThroughMenuTicker"));
   if (!gameObject) return;
   ::UnityEngine::Object::DontDestroyOnLoad(gameObject);
   if (!gameObject->AddComponent<SeeThroughRuntime::MenuTicker*>()) {
@@ -1133,6 +1133,9 @@ void RegisterGameplaySetupToggle() {
               EnsureMenuTicker();
               if (value) {
                 menuHierarchyDumped = false;
+                menuOverlayRetryFrames = 0;
+                menuOverlayRetryCycles = 0;
+                directOverlayCreateAttemptsRemaining = 24;
                 if (IsActualMenuSceneLoaded()) {
                   EnterMenu();
                 } // Otherwise MenuTicker will activate once it loads.
