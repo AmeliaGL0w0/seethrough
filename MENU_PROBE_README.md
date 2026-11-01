@@ -1,4 +1,4 @@
-# SeeThrough v0.2.6 menu lifecycle diagnostics
+# SeeThrough v0.2.7 menu lifecycle diagnostics
 
 The previous v0.2.3/v0.2.4 diagnostics are retained.
 
@@ -29,3 +29,11 @@ The menu ticker periodically retries and should eventually log a nonzero ID;
 if it does not, preserve the log for analysis.
 
 No attempts are made here to fix GraphicsTweaks' UI alpha problem.
+
+### v0.2.7 gameplay ring diagnostics
+
+`TRACK_RING_SCAN detected=N active=M hidden=P tick=F` reports component
+matches even when zero. `TRACK_RING path=Parent/Name` captures the first few
+runtime parent/name combinations. Rerun DefaultEnvironment / The First after
+boot, then OriginsEnvironment as a control; the logs can distinguish late
+instantiation from hierarchy mismatches. Component discovery is gameplay-only.

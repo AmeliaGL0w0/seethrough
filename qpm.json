@@ -6,7 +6,7 @@
   "info": {
     "name": "SeeThrough",
     "id": "transparency",
-    "version": "0.2.6",
+    "version": "0.2.7",
     "url": null,
     "additionalData": {
       "overrideSoName": "libtransparency.so",

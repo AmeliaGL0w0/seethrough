@@ -2,7 +2,7 @@
 
 A Passthrough mod for the Quest Standalone version. Let's you toggle passthrough in the main menu and gameplay
 
-## v0.2.6: menu lifecycle / delayed overlay retry
+## v0.2.7: menu lifecycle / delayed overlay retry
 
 The previous version only entered the menu when
 `MainMenuViewController::DidActivate` fired (the Solo / Multiplayer /
@@ -63,3 +63,20 @@ The Android NDK and QPM dependencies are required for local builds.
 ## Credits
 
 Original Transparency mod by LazyCoder744. Original LICENSE preserved.
+
+## v0.2.7: runtime TrackLaneRing cleanup
+
+The first name-based ring cleanup did not report disabling any ring objects in the
+Quest log. SeeThrough now finds the actual `TrackLaneRing` components, not only
+specific GameCore clone names, and deactivates their GameObjects. It checks
+periodically during gameplay because the ring prefabs can appear after the
+initial environment installer pass. It never disables the ring manager itself.
+
+The cleanup remains gameplay-only, reversible, and does not traverse or hide
+unrelated GameCore objects. Logcat diagnostics: `TRACK_RING_SCAN` summarizes
+component matches and deactivations, while `TRACK_RING path=` logs a limited
+number of runtime parent/name examples. Even a zero-match scan is logged.
+
+If the visible geometry persists while `TRACK_RING_SCAN detected=0`, the
+remaining geometry probably uses another component type or our scanner is
+missing the instantiated objects, requiring a fresh Quest hierarchy probe.

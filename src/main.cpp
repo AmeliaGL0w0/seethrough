@@ -17,6 +17,7 @@
 #include "GlobalNamespace/OVRPlugin.hpp"
 #include "GlobalNamespace/OVRPose.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
+#include "GlobalNamespace/TrackLaneRing.hpp"
 #include "scotland2/shared/modloader.h"
 #include "UnityEngine/Camera.hpp"
 #include "UnityEngine/CameraClearFlags.hpp"
@@ -127,6 +128,9 @@ struct HudTransformState {
 };
 std::vector<HudTransformState> modifiedHudTransforms;
 int environmentCleanupDelayFrames = 0;
+int ringScanTick = 0;
+int ringScanLogBudget = 12;
+int ringScanPathLogBudget = 10;
 
 
 bool EffectShouldRun() {
@@ -539,6 +543,53 @@ void RestoreHudLayout() {
   modifiedHudTransforms.clear();
 }
 
+// Runtime TrackLaneRing components identify real environment rings regardless
+// of their instantiated names or parents. EnvInfo 0.12.8 lists DefaultEnvironment
+// rings at GameCore, but Quest may reparent or spawn them after level startup.
+// Never disable TrackLaneRingsManager or any arbitrary GameCore renderers.
+void HideGameplayTrackLaneRings() {
+  if (!inLevel || !gameplayPassthroughEnabled) return;
+  auto rings = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TrackLaneRing*>(true);
+  int detected = 0;
+  int active = 0;
+  int hidden = 0;
+  for (auto ring : rings) {
+    if (!ring) continue;
+    ++detected;
+    auto go = ring->get_gameObject();
+    if (!go) continue;
+    auto tr = go->get_transform();
+    if (ringScanPathLogBudget > 0 && tr) {
+      --ringScanPathLogBudget;
+      auto parent = tr->get_parent();
+      const std::string name = ObjectName(go);
+      const std::string parentName = ObjectName(parent);
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "TRACK_RING path=%s/%s activeSelf=%d activeHierarchy=%d",
+                          parentName.c_str(), name.c_str(), go->get_activeSelf(),
+                          go->get_activeInHierarchy());
+    }
+    if (!go->get_activeSelf()) continue;
+    ++active;
+    bool tracked = false;
+    for (auto existing : hiddenSceneObjects) {
+      if (existing && existing.operator->() == go) {
+        tracked = true;
+        break;
+      }
+    }
+    if (!tracked) hiddenSceneObjects.push_back(go);
+    go->SetActive(false);
+    ++hidden;
+  }
+  if (hidden || ringScanLogBudget > 0) {
+    if (ringScanLogBudget > 0) --ringScanLogBudget;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TRACK_RING_SCAN detected=%d active=%d hidden=%d tick=%d",
+                        detected, active, hidden, ringScanTick);
+  }
+}
+
 // The Environment child containing a GameHUD is the scene's actual environment
 // root in EnvInfo. This deliberately avoids manipulating unrelated gameplay
 // hierarchy objects or every GameObject named Environment globally.
@@ -588,40 +639,9 @@ void ApplyEnvironmentAndHudLayout() {
       objectsHidden++;
     }
   }
-  // EnvInfo 0.12.8 shows that certain environments instantiate their animated
-  // rings under GameCore, OUTSIDE the Environment object/HUD-based scope above.
-  // In DefaultEnvironment ("The First"), for example, 30 small and 15 big
-  // track-lane rings live directly under GameCore. Limit this to the exact
-  // environment ring clone names documented in EnvInfo; do not touch general
-  // GameCore objects, sabers, notes, gameplay UI, or arbitrary renderers.
-  static constexpr std::array<std::string_view, 14> kGameCoreRingNames = {
-      "SmallTrackLaneRing(Clone)", "BigTrackLaneRing(Clone)",
-      "PanelsTrackLaneRing(Clone)", "PanelLightTrackLaneRing(Clone)",
-      "BigCenterLightTrackLaneRing(Clone)", "LightLinesTrackLaneRing(Clone)",
-      "ConeRing(Clone)", "ConeRingBig(Clone)", "LightsTrackLaneRing(Clone)",
-      "Panels4TrackLaneRing(Clone)", "SkrillexTrackRing1(Clone)",
-      "SkrillexTrackRing2(Clone)", "PairLaserTrackLaneRing(Clone)",
-      "TriangleTrackLaneRing(Clone)"};
-  int ringsHidden = 0;
-  for (auto candidate : transforms) {
-    if (!candidate) continue;
-    const auto name = ObjectName(candidate);
-    if (std::find(kGameCoreRingNames.begin(), kGameCoreRingNames.end(), name) ==
-        kGameCoreRingNames.end()) continue;
-    auto parent = candidate->get_parent();
-    if (!parent || ObjectName(parent) != "GameCore") continue;
-    auto gameObject = candidate->get_gameObject();
-    if (!gameObject || !gameObject->get_activeSelf()) continue;
-    gameObject->SetActive(false);
-    hiddenSceneObjects.push_back(gameObject);
-    ++ringsHidden;
-  }
-  if (ringsHidden) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "GAMECORE_RING_CLEANUP deactivated=%d (EnvInfo matched clone names)",
-                        ringsHidden);
-    PaperLogger.info("GameCore environment ring cleanup: deactivated={} rings", ringsHidden);
-  }
+  // Component-based discovery also covers instantiated rings that are no longer
+  // direct children of GameCore or do not preserve their original clone names.
+  HideGameplayTrackLaneRings();
   if (!hudRoots) {
     static int missingHudRootWarnings = 3;
     if (missingHudRootWarnings-- > 0) {
@@ -1048,6 +1068,7 @@ void DisableEffect(bool enteringLevel = false) {
   RestoreHudLayout();
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
+  ringScanTick = 0;
 }
 
 void EnterLevel() {
@@ -1058,6 +1079,9 @@ void EnterLevel() {
   inLevel = true;
   environmentCleanupDelayFrames = 3;
   sceneRefreshPasses = 12;
+  ringScanTick = 0;
+  ringScanLogBudget = 12;
+  ringScanPathLogBudget = 10;
   passthroughLayerStateLogsRemaining = 8;
   directOverlayCreateAttemptsRemaining = 24;
   overlayCreateHookLogsRemaining = 8;
@@ -1335,6 +1359,15 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
     if ((sceneRefreshPasses % 3) == 0) {
       ApplyEffectIfNeeded();
     }
+  }
+
+  // Environment ring prefabs can be instantiated or reactivated well after
+  // the initial scene setup window. Catch them throughout gameplay, at a
+  // bounded interval rather than scanning all objects every frame.
+  if (inLevel && gameplayPassthroughEnabled) {
+    ++ringScanTick;
+    const int scanInterval = ringScanTick <= 900 ? 30 : 120;
+    if ((ringScanTick % scanInterval) == 0) HideGameplayTrackLaneRings();
   }
 
   SubmitOverlayLayerDirectly("StandardLevelGameplayManager_Update");
