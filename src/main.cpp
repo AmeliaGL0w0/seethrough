@@ -588,6 +588,40 @@ void ApplyEnvironmentAndHudLayout() {
       objectsHidden++;
     }
   }
+  // EnvInfo 0.12.8 shows that certain environments instantiate their animated
+  // rings under GameCore, OUTSIDE the Environment object/HUD-based scope above.
+  // In DefaultEnvironment ("The First"), for example, 30 small and 15 big
+  // track-lane rings live directly under GameCore. Limit this to the exact
+  // environment ring clone names documented in EnvInfo; do not touch general
+  // GameCore objects, sabers, notes, gameplay UI, or arbitrary renderers.
+  static constexpr std::array<std::string_view, 14> kGameCoreRingNames = {
+      "SmallTrackLaneRing(Clone)", "BigTrackLaneRing(Clone)",
+      "PanelsTrackLaneRing(Clone)", "PanelLightTrackLaneRing(Clone)",
+      "BigCenterLightTrackLaneRing(Clone)", "LightLinesTrackLaneRing(Clone)",
+      "ConeRing(Clone)", "ConeRingBig(Clone)", "LightsTrackLaneRing(Clone)",
+      "Panels4TrackLaneRing(Clone)", "SkrillexTrackRing1(Clone)",
+      "SkrillexTrackRing2(Clone)", "PairLaserTrackLaneRing(Clone)",
+      "TriangleTrackLaneRing(Clone)"};
+  int ringsHidden = 0;
+  for (auto candidate : transforms) {
+    if (!candidate) continue;
+    const auto name = ObjectName(candidate);
+    if (std::find(kGameCoreRingNames.begin(), kGameCoreRingNames.end(), name) ==
+        kGameCoreRingNames.end()) continue;
+    auto parent = candidate->get_parent();
+    if (!parent || ObjectName(parent) != "GameCore") continue;
+    auto gameObject = candidate->get_gameObject();
+    if (!gameObject || !gameObject->get_activeSelf()) continue;
+    gameObject->SetActive(false);
+    hiddenSceneObjects.push_back(gameObject);
+    ++ringsHidden;
+  }
+  if (ringsHidden) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "GAMECORE_RING_CLEANUP deactivated=%d (EnvInfo matched clone names)",
+                        ringsHidden);
+    PaperLogger.info("GameCore environment ring cleanup: deactivated={} rings", ringsHidden);
+  }
   if (!hudRoots) {
     static int missingHudRootWarnings = 3;
     if (missingHudRootWarnings-- > 0) {

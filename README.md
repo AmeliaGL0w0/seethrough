@@ -11,8 +11,9 @@ views in the **MainMenu Unity scene**, so view activation alone is not enough.
 
 A persistent, lightweight Unity `MenuTicker` is created on first menu
 activation or when the Main Menu Passthrough switch is changed. It checks
-whether the `MainMenu` Unity scene is loaded, and keeps trying to create
-the OVR layer while the compositor reports layer ID zero. When ready, it
+for the verified `Wrapper/MenuEnvironmentManager` menu hierarchy, and keeps
+trying to create the OVR layer while the compositor reports layer ID zero.
+When ready, it
 submits the underlay every menu frame (as gameplay already does).
 It stops doing this during gameplay or when menu passthrough is disabled.
 
@@ -32,6 +33,21 @@ and other renderers are not touched. Deactivated objects are restored
 to their original active state on disable / transition. The previous
 `MENU_PROBE` and OVROverlay diagnostics are retained under the
 `Transparency` log tag for compatibility with existing ADB commands.
+
+## Gameplay: dynamically spawned environment rings
+
+EnvInfo 0.12.8 shows that **The First** (`DefaultEnvironment`) spawns
+`SmallTrackLaneRing(Clone)` and `BigTrackLaneRing(Clone)` directly under
+`GameCore`, outside the normal `Environment` hierarchy. Some other vanilla
+environments do the same with differently named rings.
+
+Gameplay cleanup now also disables only those documented top-level
+`GameCore` environment ring clone names. HUD, notes, controllers and other
+GameCore objects remain untouched. Disabled rings are restored with the other
+tracked scene objects when gameplay passthrough ends. Logs use
+`GAMECORE_RING_CLEANUP` under the legacy `Transparency` tag.
+
+Campaign-specific transitions are still experimental and lower priority.
 
 ## Known limitation
 
