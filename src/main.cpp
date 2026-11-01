@@ -22,6 +22,7 @@
 #include "UnityEngine/Component.hpp"
 #include "UnityEngine/GameObject.hpp"
 #include "UnityEngine/Object.hpp"
+#include "UnityEngine/Renderer.hpp"
 #include "UnityEngine/Transform.hpp"
 #include "UnityEngine/Vector3.hpp"
 
@@ -40,6 +41,7 @@ static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 namespace {
 constexpr std::string_view kGameplayEnabledConfigKey = "enabled";
 constexpr std::string_view kMenuEnabledConfigKey = "menu_enabled";
+constexpr std::string_view kDebugRestoreMenuCoreConfigKey = "debug_restore_menu_core_before_level";
 constexpr std::string_view kOpacityConfigKey = "opacity";
 constexpr std::string_view kBrightnessConfigKey = "brightness";
 constexpr std::string_view kContrastConfigKey = "contrast";
@@ -58,6 +60,10 @@ struct CameraState {
 
 bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
+// Debug switch: if false, keep the already-hidden MenuEnvironmentCore off
+// during gameplay startup. Always restore it on leaving gameplay or disabling
+// menu passthrough. Defaults to the safer immediate-restore behavior.
+bool restoreMenuCoreBeforeLevel = true;
 bool inLevel = false;
 bool inMainMenu = false;
 bool bsmlRegistered = false;
@@ -95,10 +101,11 @@ std::vector<CameraState> changedCameras;
 // actual Environment root. Do not globally disable Renderer components.
 // Never destroy Unity objects: scene installers may retain references to them.
 std::vector<::UnityW<::UnityEngine::GameObject>> hiddenSceneObjects;
-// Separate from the game environment objects: menu cleanup is explicit, reversible
-// and uses only verified object names. Never hide a menu parent or global Renderer.
+// Separate from gameplay environment objects: menu cleanup is explicit,
+// reversible, and targets exact tested menu paths (not global Renderer filters).
 std::vector<::UnityW<::UnityEngine::GameObject>> hiddenMenuObjects;
 int menuDiscoveryLogBudget = 36;
+bool menuHierarchyDumped = false;
 struct HudTransformState {
   ::UnityW<::UnityEngine::Transform> transform;
   ::UnityEngine::Vector3 originalPosition;
@@ -398,6 +405,10 @@ void WriteMenuEnabledConfig(bool value) {
     getModConfig().MenuEnabled.SetValue(value);
 }
 
+void WriteDebugRestoreMenuCoreConfig(bool value) {
+    getModConfig().DebugRestoreMenuCoreBeforeLevel.SetValue(value);
+}
+
 void WriteFloatConfig(std::string_view key, float value) {
     if (key == kOpacityConfigKey) getModConfig().Opacity.SetValue(value);
     else if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
@@ -602,62 +613,167 @@ bool IsProtectedMenuHierarchy(::UnityEngine::Transform* item) {
   return false;
 }
 
-bool IsExplicitMenuDecorationName(std::string_view name) {
-  static constexpr std::array<std::string_view, 16> allow = {
-      "Floor", "MenuFloor", "MenuFloorGeometry", "FloorGeometry",
-      "FloatingNote", "FloatingNotes", "FlyingNote", "FlyingNotes",
-      "MenuNote", "MenuNotes", "FloatingNotesContainer", "FloatingNotesRoot",
-      "Note (Clone)", "Note(Clone)", "MenuNote(Clone)", "MenuNote (Clone)"};
-  return std::find(allow.begin(), allow.end(), name) != allow.end();
-}
-
+// The initial diagnostic scanner remains available (MENU_PROBE messages).
+// Do not change its filtering: it is useful for comparing Quest 1.45.3 with
+// the PC 1.44.1 hierarchy used to identify the menu decoration paths.
 bool MenuObjectAlreadyHidden(::UnityEngine::GameObject* object) {
   for (auto& tracked : hiddenMenuObjects)
     if (tracked && tracked.operator->() == object) return true;
   return false;
 }
 
-void ApplyMenuDecorationsCleanup() {
-  if (inLevel || !inMainMenu || !menuPassthroughEnabled) return;
-  const auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
-  int removed = 0, possible = 0;
-  for (auto item : transforms) {
-    if (!item || IsProtectedMenuHierarchy(item)) continue;
-    auto go = item->get_gameObject();
-    if (!go || !go->get_activeSelf() || MenuObjectAlreadyHidden(go)) continue;
-    const auto name = ObjectName(item);
-    if (IsExplicitMenuDecorationName(name)) {
-      // Disabling a *specific* decoration rather than its containing environment
-      // preserves the menu UI, the Beat Saber logo and all scene initialization.
-      go->SetActive(false);
-      hiddenMenuObjects.push_back(go);
-      ++removed;
-      PaperLogger.info("Menu decoration disabled: {}", name);
-    } else if (menuDiscoveryLogBudget > 0) {
-      const auto lower = ToLower(name);
-      if (lower.find("floor") != std::string::npos ||
-          lower.find("floating") != std::string::npos ||
-          lower.find("flyingnote") != std::string::npos ||
-          lower.find("decorative") != std::string::npos ||
-          lower.find("note") != std::string::npos) {
-        --menuDiscoveryLogBudget;
-        ++possible;
-        auto parent = item->get_parent();
-        PaperLogger.info("Menu cleanup candidate NOT touched: {} (parent={})", name,
-                         parent ? ObjectName(parent) : "<root>");
-      }
+std::string MenuObjectPath(::UnityEngine::Transform* item) {
+  std::string path;
+  for (int depth = 0; item && depth < 32; ++depth, item = item->get_parent()) {
+    std::string name = ObjectName(item);
+    path = path.empty() ? name : name + "/" + path;
+  }
+  return path;
+}
+
+bool IsMenuEnvironmentCorePath(std::string_view path) {
+  return path == "Wrapper/MenuEnvironmentCore";
+}
+
+bool IsTestedMenuCleanupPath(std::string_view path) {
+  static constexpr std::array<std::string_view, 7> targets = {
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/MenuFogRing",
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BackgroundGradient",
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BasicMenuGround",
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/Notes",
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/PileOfNotes",
+      "Wrapper/MenuEnvironmentCore",
+      "Wrapper/MenuCore/Origin/MenuMainCamera/DustPS",
+  };
+  return std::find(targets.begin(), targets.end(), path) != targets.end();
+}
+
+// Diagnostic only: capture active Quest menu geometry *before* hiding the
+// tested decoration objects. Never scan from a GL render hook.
+std::string MenuShortPath(::UnityEngine::Transform* item) {
+  std::string path;
+  for (int depth = 0; item && depth < 7; ++depth, item = item->get_parent()) {
+    std::string name = ObjectName(item);
+    path = path.empty() ? name : name + "/" + path;
+  }
+  return path;
+}
+
+void DumpMenuGeometryOnce() {
+  if (menuHierarchyDumped || inLevel || !inMainMenu || !menuPassthroughEnabled) return;
+  menuHierarchyDumped = true;
+
+  auto renderers = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Renderer*>(true);
+  int total = 0, likelyTotal = 0, likelyPrinted = 0, otherPrinted = 0;
+  // Two passes keep relevant-looking menu objects first, even if the scene
+  // contains a large number of unrelated renderer components.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (auto renderer : renderers) {
+      if (!renderer || !renderer->get_enabled()) continue;
+      auto go = renderer->get_gameObject();
+      if (!go || !go->get_activeInHierarchy()) continue;
+      auto tr = go->get_transform();
+      if (!tr || IsProtectedMenuHierarchy(tr)) continue;
+
+      const std::string path = MenuShortPath(tr);
+      const std::string lower = ToLower(path);
+      bool likely = lower.find("menu") != std::string::npos ||
+                    lower.find("environment") != std::string::npos ||
+                    lower.find("floor") != std::string::npos ||
+                    lower.find("note") != std::string::npos ||
+                    lower.find("sky") != std::string::npos ||
+                    lower.find("star") != std::string::npos ||
+                    lower.find("background") != std::string::npos ||
+                    lower.find("particle") != std::string::npos ||
+                    lower.find("effect") != std::string::npos;
+      if (pass == 0) { ++total; if (likely) ++likelyTotal; }
+      if (pass == 0 && !likely) continue;
+      if (pass == 1 && likely) continue;
+      if (pass == 0 && likelyPrinted >= 240) continue;
+      if (pass == 1 && otherPrinted >= 160) continue;
+
+      __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_PROBE %s path=%s",
+                          likely ? "LIKELY" : "OTHER", path.c_str());
+      if (pass == 0) ++likelyPrinted; else ++otherPrinted;
     }
   }
-  if (removed || possible) {
-    PaperLogger.info("Menu cleanup summary: disabled={} candidateNamesLogged={} tracked={}",
-                     removed, possible, hiddenMenuObjects.size());
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "MENU_PROBE SUMMARY totalRenderers=%d likely=%d loggedLikely=%d loggedOther=%d",
+                      total, likelyTotal, likelyPrinted, otherPrinted);
+}
+
+void ApplyMenuDecorationsCleanup() {
+  // Cleanup is strictly opt-in, never triggered by gameplay passthrough alone.
+  if (inLevel || !inMainMenu || !menuPassthroughEnabled) return;
+  DumpMenuGeometryOnce();
+  const auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+  int disabled = 0;
+  std::array<bool, 7> seen{};
+  static constexpr std::array<std::string_view, 7> targets = {
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/MenuFogRing",
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BackgroundGradient",
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BasicMenuGround",
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/Notes",
+      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/PileOfNotes",
+      "Wrapper/MenuEnvironmentCore",
+      "Wrapper/MenuCore/Origin/MenuMainCamera/DustPS",
+  };
+  for (auto item : transforms) {
+    if (!item) continue;
+    // Most Transform objects are UI or gameplay systems. Check the leaf name
+    // first; building full paths for every Transform would be expensive on Quest.
+    const std::string leafName = ObjectName(item);
+    if (leafName != "MenuFogRing" && leafName != "BackgroundGradient" &&
+        leafName != "BasicMenuGround" && leafName != "Notes" &&
+        leafName != "PileOfNotes" && leafName != "MenuEnvironmentCore" &&
+        leafName != "DustPS") continue;
+    if (IsProtectedMenuHierarchy(item)) continue;
+    const std::string path = MenuObjectPath(item);
+    if (!IsTestedMenuCleanupPath(path)) continue;
+    auto match = std::find(targets.begin(), targets.end(), std::string_view(path));
+    if (match != targets.end()) seen[match - targets.begin()] = true;
+    auto go = item->get_gameObject();
+    if (!go || !go->get_activeSelf() || MenuObjectAlreadyHidden(go)) continue;
+    // Original inactive state is preserved by only tracking activeSelf=true.
+    // Logo/GlowLines, fireworks, avatar systems, BSML and SiraUtil are untouched.
+    hiddenMenuObjects.push_back(go);
+    go->SetActive(false);
+    ++disabled;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP disabled path=%s", path.c_str());
+    PaperLogger.info("MENU_CLEANUP disabled path={}", path);
+  }
+  if (disabled) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP summary disabled=%d tracked=%zu", disabled, hiddenMenuObjects.size());
+  }
+  // Only report absent paths during the first diagnostic pass, to avoid spam.
+  // Differences between PC and Quest hierarchy do not trigger name-only hiding.
+  if (menuDiscoveryLogBudget > 0) {
+    for (size_t i = 0; i < targets.size(); ++i) {
+      if (!seen[i]) {
+        __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP path missing: %s", targets[i].data());
+        --menuDiscoveryLogBudget;
+      }
+    }
+    menuDiscoveryLogBudget = 0;
   }
 }
 
-void RestoreHiddenMenuObjects() {
-  for (auto it = hiddenMenuObjects.rbegin(); it != hiddenMenuObjects.rend(); ++it)
-    if (*it) (*it)->SetActive(true);
-  hiddenMenuObjects.clear();
+void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
+  std::vector<::UnityW<::UnityEngine::GameObject>> deferred;
+  int restored = 0;
+  for (auto it = hiddenMenuObjects.rbegin(); it != hiddenMenuObjects.rend(); ++it) {
+    if (!*it) continue; // Scene objects can be destroyed during transitions.
+    if (deferMenuCore && IsMenuEnvironmentCorePath(MenuObjectPath((*it)->get_transform()))) {
+      deferred.push_back(*it);
+      continue;
+    }
+    (*it)->SetActive(true);
+    ++restored;
+  }
+  hiddenMenuObjects.swap(deferred);
+  if (restored || !hiddenMenuObjects.empty()) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP restore restored=%d deferred=%zu", restored, hiddenMenuObjects.size());
+  }
 }
 
 void SetOvrManagerPassthroughEnabled(bool enabled) {
@@ -872,19 +988,23 @@ void ApplyEffectIfNeeded() {
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
 }
 
-void DisableEffect() {
+void DisableEffect(bool enteringLevel = false) {
   SetPassthroughVisible(false);
   RestoreCameraClears();
   RestoreHiddenSceneObjects();
-  RestoreHiddenMenuObjects();
+  // Debug A/B test: optionally leave MenuEnvironmentCore disabled through
+  // level startup. All other menu decorations are restored immediately, and
+  // the core is always restored when gameplay ends or the menu toggle is OFF.
+  RestoreHiddenMenuObjects(enteringLevel && !restoreMenuCoreBeforeLevel);
   RestoreHudLayout();
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
 }
 
 void EnterLevel() {
-  // Disable the menu effect before taking snapshots of gameplay cameras.
-  DisableEffect();
+  // Disable menu passthrough before taking snapshots of gameplay cameras.
+  // The debug flag controls only restoration of MenuEnvironmentCore.
+  DisableEffect(true);
   inMainMenu = false;
   inLevel = true;
   environmentCleanupDelayFrames = 3;
@@ -907,6 +1027,9 @@ void ExitLevel() {
 
 void EnterMenu() {
   if (inLevel) return;
+  // Restore a core deferred for debugging before a new menu cleanup pass.
+  // In normal operation this is already empty.
+  if (!hiddenMenuObjects.empty()) RestoreHiddenMenuObjects();
   inMainMenu = true;
   if (menuPassthroughEnabled) ApplyEffectIfNeeded();
 }
@@ -955,9 +1078,26 @@ void RegisterGameplaySetupToggle() {
           auto menuToggle = BSML::Lite::CreateToggle(settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
             menuPassthroughEnabled = value;
             WriteMenuEnabledConfig(value);
-            if (!inLevel && inMainMenu) RefreshSettingEffect();
+            __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                                "MENU_TOGGLE enabled=%d inLevel=%d inMainMenu=%d",
+                                value, inLevel, inMainMenu);
+            if (!inLevel) {
+              // GameplaySetup settings live in a menu submenu; do not wait for
+              // MainMenuViewController::DidActivate to fire on navigation back.
+              inMainMenu = true;
+              if (value) menuHierarchyDumped = false; // Inspect the current menu once.
+              RefreshSettingEffect();
+            }
           });
           if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
+
+          auto debugRestoreToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Debug: Restore Menu Core Before Level", restoreMenuCoreBeforeLevel, [](bool value) {
+                restoreMenuCoreBeforeLevel = value;
+                WriteDebugRestoreMenuCoreConfig(value);
+                __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_DEBUG restoreCoreBeforeLevel=%d", value);
+              });
+          if (debugRestoreToggle) debugRestoreToggle->get_gameObject()->set_name("TransparencyMenuCoreRestoreDebugToggle");
 
 
           BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
@@ -1095,6 +1235,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
+  restoreMenuCoreBeforeLevel = getModConfig().DebugRestoreMenuCoreBeforeLevel.GetValue();
   passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
   passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
   passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
