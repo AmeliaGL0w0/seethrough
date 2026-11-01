@@ -4,9 +4,9 @@
   "sharedDir": "shared",
   "dependenciesDir": "extern",
   "info": {
-    "name": "Transparency",
+    "name": "SeeThrough",
     "id": "transparency",
-    "version": "0.2.4",
+    "version": "0.2.5",
     "url": null,
     "additionalData": {
       "overrideSoName": "libtransparency.so",
@@ -46,7 +46,7 @@
       "./extern/libs"
     ],
     "qmodIncludeFiles": [],
-    "qmodOutput": "./Transparency.qmod",
+    "qmodOutput": "./SeeThrough.qmod",
     "ndk": "^29.0.14206865"
   },
   "dependencies": [

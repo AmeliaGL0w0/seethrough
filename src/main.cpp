@@ -4,6 +4,10 @@
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Settings.hpp"
 #include "bsml/shared/BSML/Components/Settings/ToggleSetting.hpp"
+#include "custom-types/shared/macros.hpp"
+#include "custom-types/shared/register.hpp"
+#include "UnityEngine/MonoBehaviour.hpp"
+#include "UnityEngine/SceneManagement/SceneManager.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
 #include "GlobalNamespace/MainMenuViewController.hpp"
@@ -33,6 +37,13 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+// A small persistent Unity component retries underlay creation/submission in
+// menus, where StandardLevelGameplayManager::Update never runs.
+DECLARE_CLASS_CODEGEN(SeeThroughRuntime, MenuTicker, ::UnityEngine::MonoBehaviour,
+    DECLARE_INSTANCE_METHOD(void, Update);
+)
+DEFINE_TYPE(SeeThroughRuntime, MenuTicker);
 
 static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 // Stores the ID and version of our mod, and is sent to
@@ -106,6 +117,11 @@ std::vector<::UnityW<::UnityEngine::GameObject>> hiddenSceneObjects;
 std::vector<::UnityW<::UnityEngine::GameObject>> hiddenMenuObjects;
 int menuDiscoveryLogBudget = 36;
 bool menuHierarchyDumped = false;
+::UnityW<::UnityEngine::GameObject> menuTickerObject;
+int menuTickerFrames = 0;
+int menuOverlayRetryFrames = 0;
+int menuOverlayRetryCycles = 0;
+bool menuSceneLoadedLastReported = false;
 struct HudTransformState {
   ::UnityW<::UnityEngine::Transform> transform;
   ::UnityEngine::Vector3 originalPosition;
@@ -1018,6 +1034,27 @@ void EnterLevel() {
   ApplyEffectIfNeeded();
 }
 
+bool IsActualMenuSceneLoaded() {
+  // MainMenu is the Unity scene; MainMenuViewController is only *one* view
+  // inside it. Solo, player settings and Mods tabs share the scene.
+  auto scene = ::UnityEngine::SceneManagement::SceneManager::GetSceneByName("MainMenu");
+  return scene.get_isLoaded();
+}
+
+void EnsureMenuTicker() {
+  if (menuTickerObject) return;
+  auto gameObject = ::UnityEngine::GameObject::New_ctor("SeeThroughMenuTicker");
+  if (!gameObject) return;
+  ::UnityEngine::Object::DontDestroyOnLoad(gameObject);
+  if (!gameObject->AddComponent<SeeThroughRuntime::MenuTicker*>()) {
+    ::UnityEngine::Object::Destroy(gameObject);
+    AndroidInfo("MENU_TICKER failed to attach Unity Update component.");
+    return;
+  }
+  menuTickerObject = gameObject;
+  AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
+}
+
 void ExitLevel() {
   DisableEffect();
   inLevel = false;
@@ -1027,10 +1064,19 @@ void ExitLevel() {
 
 void EnterMenu() {
   if (inLevel) return;
-  // Restore a core deferred for debugging before a new menu cleanup pass.
-  // In normal operation this is already empty.
-  if (!hiddenMenuObjects.empty()) RestoreHiddenMenuObjects();
+  EnsureMenuTicker();
+  const bool enteringMenuScene = !inMainMenu;
+  // Only restore a core deferred for the gameplay transition when we
+  // actually enter the menu; UI navigation must not toggle scenery.
+  if (enteringMenuScene && !hiddenMenuObjects.empty()) RestoreHiddenMenuObjects();
   inMainMenu = true;
+  if (enteringMenuScene) {
+    menuOverlayRetryCycles = 0;
+    menuOverlayRetryFrames = 0;
+    directOverlayCreateAttemptsRemaining = 24;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
+  }
   if (menuPassthroughEnabled) ApplyEffectIfNeeded();
 }
 
@@ -1051,7 +1097,7 @@ void RegisterGameplaySetupToggle() {
   try {
     BSML::Init();
     bsmlRegistered = BSML::Register::RegisterGameplaySetupTab(
-        "Transparency",
+        "SeeThrough",
         [](UnityEngine::GameObject* parent, bool firstActivation) {
           if (!parent || !firstActivation) {
             return;
@@ -1082,11 +1128,17 @@ void RegisterGameplaySetupToggle() {
                                 "MENU_TOGGLE enabled=%d inLevel=%d inMainMenu=%d",
                                 value, inLevel, inMainMenu);
             if (!inLevel) {
-              // GameplaySetup settings live in a menu submenu; do not wait for
-              // MainMenuViewController::DidActivate to fire on navigation back.
-              inMainMenu = true;
-              if (value) menuHierarchyDumped = false; // Inspect the current menu once.
-              RefreshSettingEffect();
+              // This is a Mods tab inside the player/solo menu, not the
+              // MainMenuViewController. Detect the *scene*, not the active UI.
+              EnsureMenuTicker();
+              if (value) {
+                menuHierarchyDumped = false;
+                if (IsActualMenuSceneLoaded()) {
+                  EnterMenu();
+                } // Otherwise MenuTicker will activate once it loads.
+              } else {
+                RefreshSettingEffect(); // restores all originally active objects
+              }
             }
           });
           if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
@@ -1138,6 +1190,44 @@ void RegisterGameplaySetupToggle() {
   }
 }
 } // namespace
+
+void SeeThroughRuntime::MenuTicker::Update() {
+  if (inLevel || !menuPassthroughEnabled) return;
+
+  // Look for the Unity scene every few frames, not just the "Solo / Party"
+  // MainMenuViewController activation. This covers all menu sub-screens.
+  if (++menuTickerFrames % 12 == 0) {
+    const bool menuLoaded = IsActualMenuSceneLoaded();
+    if (menuLoaded != menuSceneLoadedLastReported) {
+      menuSceneLoadedLastReported = menuLoaded;
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "MENU_TICKER sceneLoaded=%d inMainMenu=%d", menuLoaded, inMainMenu);
+    }
+    if (menuLoaded && !inMainMenu) EnterMenu();
+    else if (!menuLoaded && inMainMenu) {
+      DisableEffect();
+      inMainMenu = false;
+    }
+  }
+
+  if (!EffectShouldRun() || !passthroughLayer) return;
+  auto overlay = GetPassthroughOverlay();
+  if (overlay && overlay->get_layerId() != 0) {
+    // Gameplay already submits each frame. Do the same in all menu views.
+    SubmitOverlayLayerDirectly("MenuTicker");
+  } else if (++menuOverlayRetryFrames % 12 == 0) {
+    // Layer allocation may be delayed by the XR runtime for a few seconds.
+    // Bounded retry windows avoid giving up before Meta assigns a layerId.
+    if (directOverlayCreateAttemptsRemaining <= 0) {
+      if (menuOverlayRetryCycles >= 3) return;
+      ++menuOverlayRetryCycles;
+      directOverlayCreateAttemptsRemaining = 24;
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "MENU_TICKER overlay retry window=%d", menuOverlayRetryCycles);
+    }
+    TryCreateOverlayLayerDirectly("MenuTicker");
+  }
+}
 
 MAKE_HOOK_MATCH(OVROverlay_CreateLayer, &::GlobalNamespace::OVROverlay::CreateLayer, bool, ::GlobalNamespace::OVROverlay* self, int32_t mipLevels, int32_t sampleCount,
                 ::GlobalNamespace::OVRPlugin_EyeTextureFormat etFormat, int32_t flags, ::GlobalNamespace::OVRPlugin_Sizei size, ::GlobalNamespace::OVRPlugin_OverlayShape shape) {
@@ -1251,6 +1341,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("late_load entered");
   i2c::functions::initialize();
+  custom_types::Register::AutoRegister();
 
   PaperLogger.info("Installing hooks...");
 

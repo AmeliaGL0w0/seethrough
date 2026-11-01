@@ -1,22 +1,70 @@
-# Transparency — Quest 1.45.3 (v0.2.3 menu passthrough prototype)
+# SeeThrough — Quest Beat Saber 1.45.3 (v0.2.5)
 
-This revision extends the **Quest-tested v0.2.2** gameplay environment cleanup with two independent persisted toggles:
+SeeThrough adds passthrough to Beat Saber gameplay and menus. It is based on
+**Transparency**, originally by **LazyCoder744**.
 
-- **Gameplay Passthrough** (`enabled`, default `true`) — existing EnvInfo-based environment cleanup and original LinkinPark HUD offsets; Glass Desert HUD exception preserved.
-- **Main Menu Passthrough** (`menu_enabled`, default `false`) — opt-in for experimental menu rendering; camera clear settings are only modified for eligible non-UI cameras.
+This is an experimental Quest 3 port for `1.45.3_30054` (bs-cordl 4503).
 
-Both switches appear in the Transparency gameplay-setup tab, alongside existing camera style sliders. Turning either off only affects its own scene category. Switching into gameplay temporarily restores menu objects/camera states before applying gameplay passthrough; returning to the menu is handled by `MainMenuViewController::DidActivate`. No global renderer filter is present.
+## Options
 
-## Menu visual cleanup: intentionally cautious
+The in-game **SeeThrough** gameplay setup tab has:
 
-EnvInfo 0.12.8 has **no menu hierarchy**. The code avoids disabling entire menu root objects or broad renderer sets. Only precise decorative object names (`Floor`, `MenuFloor`, `FloatingNotes`, `FlyingNotes`, etc.) can be disabled while a menu view is active. Ancestors associated with UI panels, logos, controllers, buttons, and screens are protected, and disabled objects are reactivated on toggle-off or scene change. Unmatched names containing `floor`, `floating`, etc. are logged as `Menu cleanup candidate NOT touched:` so we can refine the exact names after testing.
+- **Gameplay Passthrough** (`enabled`, default true): EnvInfo-based
+  environment cleanup and existing LinkinPark HUD adjustments, with the
+  Glass Desert exclusion retained.
+- **Main Menu Passthrough** (`menu_enabled`, default false): opt-in menu
+  passthrough; only seven confirmed scenery nodes are disabled.
+- **Debug: Restore Menu Core Before Level** (default true): when false,
+  `MenuEnvironmentCore` can remain disabled through gameplay startup,
+  and is restored when leaving gameplay.
 
-**IMPORTANT:** This menu removal allowlist and the `MainMenuViewController` hook have **not been tested on 1.45.3**. Floor/note objects with unexpected names or created later may still show. The option defaults **off** for this reason. Preserve a known-working v0.2.2 QMOD for rollback. If you test, collect `Transparency` logs from opening the menu and toggling the new menu option, particularly the menu cleanup diagnostics. Menu cleanup is only invoked from menu activation and the menu setting toggle, never from GL/overlay callbacks. This may require follow-up changes after identifying 1.45.3's real menu hierarchy.
+The camera opacity, brightness, contrast and saturation settings remain
+available. Original config keys and the **internal mod ID `transparency`**
+are intentionally preserved to avoid losing existing settings or requiring
+an uninstall. The native library remains `libtransparency.so`.
 
-## Build
+## v0.2.5: menu lifecycle / delayed overlay retry
 
-Same `.github/workflows/build.yml` as v0.2.2: it compiles on push and PR, packages the `.qmod`, and uploads libraries. The project still targets `1.45.3_30054` / bs-cordl 4503.
+The previous version only entered the menu when
+`MainMenuViewController::DidActivate` fired (the Solo / Multiplayer /
+Party / Campaign main view). The settings tab is reached through other UI
+views in the **MainMenu Unity scene**, so view activation alone is not enough.
+
+A persistent, lightweight Unity `MenuTicker` is created on first menu
+activation or when the Main Menu Passthrough switch is changed. It checks
+whether the `MainMenu` Unity scene is loaded, and keeps trying to create
+the OVR layer while the compositor reports layer ID zero. When ready, it
+submits the underlay every menu frame (as gameplay already does).
+It stops doing this during gameplay or when menu passthrough is disabled.
+
+**Menu scenery cleanup is only enabled when Main Menu Passthrough is ON.**
+Exactly these seven objects are targeted (hierarchy paths are matched):
+
+- `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/MenuFogRing`
+- `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BackgroundGradient`
+- `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BasicMenuGround`
+- `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/Notes`
+- `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/PileOfNotes`
+- `Wrapper/MenuEnvironmentCore`
+- `Wrapper/MenuCore/Origin/MenuMainCamera/DustPS`
+
+The logo, GlowLines, fireworks, avatar objects, BSML / SiraUtil, menu UI
+and other renderers are not touched. Deactivated objects are restored
+to their original active state on disable / transition. The previous
+`MENU_PROBE` and OVROverlay diagnostics are retained under the
+`Transparency` log tag for compatibility with existing ADB commands.
+
+## Known limitation
+
+Passthrough can make existing UI appear keyed-out. That compositing / alpha
+issue is outside this mod's current scope, pending a GraphicsTweaks fix.
+
+## Building
+
+Run `.github/workflows/build.yml`. The workflow packages
+`SeeThrough.qmod` and publishes the QMOD plus release/debug native libraries.
+The Android NDK and QPM dependencies are required for local builds.
 
 ## Credits
 
-Original mod by Lazycoder744. Original LICENSE preserved.
+Original Transparency mod by LazyCoder744. Original LICENSE preserved.
