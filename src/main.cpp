@@ -612,8 +612,8 @@ bool IsExplicitMenuDecorationName(std::string_view name) {
 }
 
 bool MenuObjectAlreadyHidden(::UnityEngine::GameObject* object) {
-  for (auto const& tracked : hiddenMenuObjects)
-    if (tracked && static_cast<::UnityEngine::GameObject*>(tracked) == object) return true;
+  for (auto& tracked : hiddenMenuObjects)
+    if (tracked && tracked.operator->() == object) return true;
   return false;
 }
 
