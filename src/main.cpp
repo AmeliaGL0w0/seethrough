@@ -7,7 +7,6 @@
 #include "custom-types/shared/macros.hpp"
 #include "custom-types/shared/register.hpp"
 #include "UnityEngine/MonoBehaviour.hpp"
-#include "UnityEngine/SceneManagement/SceneManager.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
 #include "GlobalNamespace/MainMenuViewController.hpp"
@@ -1035,10 +1034,11 @@ void EnterLevel() {
 }
 
 bool IsActualMenuSceneLoaded() {
-  // MainMenu is the Unity scene; MainMenuViewController is only *one* view
-  // inside it. Solo, player settings and Mods tabs share the scene.
-  auto scene = ::UnityEngine::SceneManagement::SceneManager::GetSceneByName("MainMenu");
-  return scene.get_isLoaded();
+  // The known active menu hierarchy is present in the Solo/Mods submenus as
+  // well as the main landing view. Use it as a scene sentinel instead of
+  // UnityEngine.Scene::get_isLoaded, unavailable in the Quest IL2CPP link.
+  return static_cast<bool>(::UnityEngine::GameObject::Find(
+      ::StringW("Wrapper/MenuEnvironmentManager")));
 }
 
 void EnsureMenuTicker() {
