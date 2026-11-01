@@ -4,39 +4,15 @@
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Settings.hpp"
 #include "bsml/shared/BSML/Components/Settings/ToggleSetting.hpp"
-#include "GlobalNamespace/BaseNoteVisuals.hpp"
-#include "GlobalNamespace/BombExplosionEffect.hpp"
-#include "GlobalNamespace/BombNoteController.hpp"
-#include "GlobalNamespace/BoxCuttableBySaber.hpp"
-#include "GlobalNamespace/BurstSliderGameNoteController.hpp"
-#include "GlobalNamespace/ColorNoteVisuals.hpp"
-#include "GlobalNamespace/CuttableBySaber.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
-#include "GlobalNamespace/GameNoteController.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
-#include "GlobalNamespace/NoteControllerBase.hpp"
-#include "GlobalNamespace/NoteCutParticlesEffect.hpp"
-#include "GlobalNamespace/NoteDebris.hpp"
-#include "GlobalNamespace/NoteTrailEffect.hpp"
 #include "GlobalNamespace/OVRCameraRig.hpp"
 #include "GlobalNamespace/OVRManager.hpp"
 #include "GlobalNamespace/OVROverlay.hpp"
 #include "GlobalNamespace/OVRPassthroughLayer.hpp"
 #include "GlobalNamespace/OVRPlugin.hpp"
 #include "GlobalNamespace/OVRPose.hpp"
-#include "GlobalNamespace/ObstacleController.hpp"
-#include "GlobalNamespace/ObstacleControllerBase.hpp"
-#include "GlobalNamespace/Saber.hpp"
-#include "GlobalNamespace/SaberClashEffect.hpp"
-#include "GlobalNamespace/SaberModelController.hpp"
-#include "GlobalNamespace/SaberTrail.hpp"
-#include "GlobalNamespace/SaberTrailRenderer.hpp"
-#include "GlobalNamespace/SliderController.hpp"
-#include "GlobalNamespace/SliderControllerBase.hpp"
-#include "GlobalNamespace/SliderMeshController.hpp"
-#include "GlobalNamespace/SphereCuttableBySaber.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
-#include "GlobalNamespace/StretchableObstacle.hpp"
 #include "scotland2/shared/modloader.h"
 #include "UnityEngine/Camera.hpp"
 #include "UnityEngine/CameraClearFlags.hpp"
@@ -45,7 +21,6 @@
 #include "UnityEngine/Component.hpp"
 #include "UnityEngine/GameObject.hpp"
 #include "UnityEngine/Object.hpp"
-#include "UnityEngine/Renderer.hpp"
 #include "UnityEngine/Transform.hpp"
 #include "UnityEngine/Vector3.hpp"
 
@@ -53,7 +28,6 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -112,10 +86,10 @@ float passthroughSaturation = kDefaultPassthroughSaturation;
 
 ::UnityW<::GlobalNamespace::OVRPassthroughLayer> passthroughLayer;
 std::vector<CameraState> changedCameras;
-std::vector<::UnityW<::UnityEngine::Renderer>> hiddenRenderers;
 
-// Reversible environment cleanup: never destroy Unity objects, because the scene
-// installers and gameplay systems may still hold references to them.
+// Exclusive environment hiding strategy: deactivate decorative children of the
+// actual Environment root. Do not globally disable Renderer components.
+// Never destroy Unity objects: scene installers may retain references to them.
 std::vector<::UnityW<::UnityEngine::GameObject>> hiddenSceneObjects;
 struct HudTransformState {
   ::UnityW<::UnityEngine::Transform> transform;
@@ -388,37 +362,11 @@ std::string ToLower(std::string value) {
   return value;
 }
 
-bool ContainsAny(std::string_view value, std::span<const std::string_view> needles) {
-  for (auto needle : needles) {
-    if (!needle.empty() && value.find(needle) != std::string_view::npos) {
-      return true;
-    }
-  }
-  return false;
-}
-
 std::string ObjectName(::UnityEngine::Object* object) {
   if (!object) {
     return {};
   }
   return ToStdString(object->get_name());
-}
-
-std::string HierarchyName(::UnityEngine::Component* component) {
-  if (!component) {
-    return {};
-  }
-
-  std::string hierarchy;
-  auto transform = component->get_transform();
-  for (int depth = 0; transform && depth < 32; depth++) {
-    if (!hierarchy.empty()) {
-      hierarchy += '/';
-    }
-    hierarchy += ObjectName(transform);
-    transform = transform->get_parent();
-  }
-  return hierarchy;
 }
 
 bool ReadEnabledConfig() {
@@ -443,47 +391,6 @@ void WriteFloatConfig(std::string_view key, float value) {
     else if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
     else if (key == kContrastConfigKey) getModConfig().Contrast.SetValue(value);
     else if (key == kSaturationConfigKey) getModConfig().Saturation.SetValue(value);
-}
-
-template <typename T> bool HasComponentInParent(::UnityEngine::GameObject* gameObject) {
-  return gameObject && gameObject->GetComponentInParent<T>(true);
-}
-
-bool HasGameplayComponentParent(::UnityEngine::Renderer* renderer) {
-  if (!renderer) {
-    return false;
-  }
-
-  auto gameObject = renderer->get_gameObject();
-  if (!gameObject) {
-    return false;
-  }
-
-  return HasComponentInParent<::GlobalNamespace::Saber*>(gameObject) || HasComponentInParent<::GlobalNamespace::SaberModelController*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::SaberTrail*>(gameObject) || HasComponentInParent<::GlobalNamespace::SaberTrailRenderer*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::SaberClashEffect*>(gameObject) || HasComponentInParent<::GlobalNamespace::NoteControllerBase*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::GameNoteController*>(gameObject) || HasComponentInParent<::GlobalNamespace::BombNoteController*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::BombExplosionEffect*>(gameObject) || HasComponentInParent<::GlobalNamespace::BaseNoteVisuals*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::ColorNoteVisuals*>(gameObject) || HasComponentInParent<::GlobalNamespace::BurstSliderGameNoteController*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::SliderControllerBase*>(gameObject) || HasComponentInParent<::GlobalNamespace::SliderController*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::SliderMeshController*>(gameObject) || HasComponentInParent<::GlobalNamespace::ObstacleControllerBase*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::ObstacleController*>(gameObject) || HasComponentInParent<::GlobalNamespace::StretchableObstacle*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::NoteDebris*>(gameObject) || HasComponentInParent<::GlobalNamespace::NoteCutParticlesEffect*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::NoteTrailEffect*>(gameObject) || HasComponentInParent<::GlobalNamespace::CuttableBySaber*>(gameObject) ||
-         HasComponentInParent<::GlobalNamespace::BoxCuttableBySaber*>(gameObject) || HasComponentInParent<::GlobalNamespace::SphereCuttableBySaber*>(gameObject);
-}
-
-bool ShouldHideRenderer(::UnityEngine::Renderer* renderer) {
-  if (!renderer || !renderer->get_enabled() || HasGameplayComponentParent(renderer)) {
-    return false;
-  }
-
-  static constexpr std::array<std::string_view, 20> keepTokens = {"saber",  "note",  "bomb", "obstacle", "block", "debris", "slice",
-                                                                  "score",  "combo", "energy", "ui",       "canvas", "text",  "hud",
-                                                                  "arrow",  "pause", "menu", "multiplier", "progress", "player"};
-
-  auto name = ToLower(HierarchyName(renderer));
-  return !ContainsAny(name, keepTokens);
 }
 
 bool IsTrackedCamera(::UnityEngine::Camera* camera) {
@@ -522,34 +429,6 @@ void RestoreCameraClears() {
     state.camera->set_backgroundColor(state.backgroundColor);
   }
   changedCameras.clear();
-}
-
-void HideEnvironmentRenderers() {
-  auto renderers = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Renderer*>(true);
-  int hiddenThisPass = 0;
-
-  for (auto renderer : renderers) {
-    if (!ShouldHideRenderer(renderer)) {
-      continue;
-    }
-
-    renderer->set_enabled(false);
-    hiddenRenderers.push_back(renderer);
-    hiddenThisPass++;
-  }
-
-  if (hiddenThisPass > 0) {
-    PaperLogger.info("Disabled {} non-gameplay renderers for passthrough.", hiddenThisPass);
-  }
-}
-
-void RestoreHiddenRenderers() {
-  for (auto renderer : hiddenRenderers) {
-    if (renderer) {
-      renderer->set_enabled(true);
-    }
-  }
-  hiddenRenderers.clear();
 }
 
 // Extracted from EnvInfo 0.12.8's original LinkinParkEnvironment.json.
@@ -661,7 +540,7 @@ void ApplyEnvironmentAndHudLayout() {
   if (!hudRoots) {
     static int missingHudRootWarnings = 3;
     if (missingHudRootWarnings-- > 0) {
-      PaperLogger.warn("No environment HUD root located; keeping baseline renderer filtering only for this pass.");
+      PaperLogger.warn("No Environment HUD root located; scene objects were not deactivated in this pass (no legacy renderer fallback).");
     }
   }
   if ((hudRoots || objectsHidden) && (objectsHidden || hudParts)) {
@@ -875,8 +754,9 @@ void ApplyEffectIfNeeded() {
     return;
   }
 
+  // Transparent clearing is part of passthrough compositing, not environment
+  // removal. The EnvInfo-scoped object deactivation below is the only removal path.
   MakeCameraClearsTransparent();
-  HideEnvironmentRenderers();
   if (environmentCleanupDelayFrames == 0) ApplyEnvironmentAndHudLayout();
   LogPassthroughLayerState("after applying passthrough effect");
   TryCreateOverlayLayerDirectly("ApplyEffectIfNeeded");
@@ -886,7 +766,6 @@ void ApplyEffectIfNeeded() {
 void DisableEffect() {
   SetPassthroughVisible(false);
   RestoreCameraClears();
-  RestoreHiddenRenderers();
   RestoreHiddenSceneObjects();
   RestoreHudLayout();
   environmentCleanupDelayFrames = 0;
