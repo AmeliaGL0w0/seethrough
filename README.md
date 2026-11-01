@@ -1,27 +1,6 @@
-# SeeThrough — Quest Beat Saber 1.45.3 (v0.2.5)
+# SeeThrough — Quest 1.45.3
 
-SeeThrough adds passthrough to Beat Saber gameplay and menus. It is based on
-**Transparency**, originally by **LazyCoder744**.
-
-This is an experimental Quest 3 port for `1.45.3_30054` (bs-cordl 4503).
-
-## Options
-
-The in-game **SeeThrough** gameplay setup tab has:
-
-- **Gameplay Passthrough** (`enabled`, default true): EnvInfo-based
-  environment cleanup and existing LinkinPark HUD adjustments, with the
-  Glass Desert exclusion retained.
-- **Main Menu Passthrough** (`menu_enabled`, default false): opt-in menu
-  passthrough; only seven confirmed scenery nodes are disabled.
-- **Debug: Restore Menu Core Before Level** (default true): when false,
-  `MenuEnvironmentCore` can remain disabled through gameplay startup,
-  and is restored when leaving gameplay.
-
-The camera opacity, brightness, contrast and saturation settings remain
-available. Original config keys and the **internal mod ID `transparency`**
-are intentionally preserved to avoid losing existing settings or requiring
-an uninstall. The native library remains `libtransparency.so`.
+A Passthrough mod for the Quest Standalone version. Let's you toggle passthrough in the main menu and gameplay
 
 ## v0.2.5: menu lifecycle / delayed overlay retry
 
