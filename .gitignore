@@ -1,0 +1,12 @@
+# Generated QPM/CMake build outputs
+/build/
+/extern/
+/shared/
+/Transparency.qmod
+/stripped_libtransparency.so
+/mod.schema.json
+/.cache/
+*.log
+
+# Machine-specific toolchain settings
+/ndkpath.txt

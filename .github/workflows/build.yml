@@ -1,0 +1,96 @@
+name: Transparency Quest 1.45.3 build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out Transparency
+        uses: actions/checkout@v4
+
+      - name: Install Ninja
+        uses: seanmiddleditch/gha-setup-ninja@v5
+
+      - name: Install QPM, NDK and restore dependencies
+        uses: Fernthedev/qpm-action@v1
+        with:
+          resolve_ndk: true
+          workflow_token: ${{ secrets.GITHUB_TOKEN }}
+          restore: true
+          cache: true
+
+      - name: Verify 1.45.3 target and toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PYCODE'
+          import json
+          qpm = json.load(open('qpm.json'))
+          mod = json.load(open('mod.json'))
+          deps = {d['id']: d['versionRange'] for d in qpm['dependencies']}
+          assert mod['packageVersion'] == '1.45.3_30054'
+          assert deps['bs-cordl'].startswith('^4503.')
+          print('Target and codegen version verified')
+          PYCODE
+          command -v qpm
+          command -v pwsh
+          command -v cmake
+          command -v ninja
+
+      - name: Compile native library
+        shell: bash
+        run: |
+          set -euo pipefail
+          pwsh ./scripts/build.ps1 -clean
+          test -s build/libtransparency.so
+          test -s build/debug/libtransparency.so
+
+      - name: Generate QMOD manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          qpm qmod manifest
+          python3 - <<'PYCODE'
+          import json
+          m = json.load(open('mod.json'))
+          assert m['packageVersion'] == '1.45.3_30054', m['packageVersion']
+          assert m['id'] == 'transparency'
+          print('QMOD manifest validated')
+          PYCODE
+
+      - name: Package QMOD
+        shell: bash
+        run: |
+          set -euo pipefail
+          pwsh ./scripts/createqmod.ps1 Transparency
+          test -s Transparency.qmod
+          unzip -t Transparency.qmod
+
+      - name: Upload QMOD
+        uses: actions/upload-artifact@v4
+        with:
+          name: Transparency-1.45.3-qmod
+          path: Transparency.qmod
+          if-no-files-found: error
+
+      - name: Upload stripped native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: Transparency-1.45.3-so
+          path: build/libtransparency.so
+          if-no-files-found: error
+
+      - name: Upload debug library
+        uses: actions/upload-artifact@v4
+        with:
+          name: Transparency-1.45.3-debug
+          path: build/debug/libtransparency.so
+          if-no-files-found: error
