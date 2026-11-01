@@ -6,6 +6,7 @@
 #include "bsml/shared/BSML/Components/Settings/ToggleSetting.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
+#include "GlobalNamespace/MainMenuViewController.hpp"
 #include "GlobalNamespace/OVRCameraRig.hpp"
 #include "GlobalNamespace/OVRManager.hpp"
 #include "GlobalNamespace/OVROverlay.hpp"
@@ -37,7 +38,8 @@ static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 // the modloader upon startup
 
 namespace {
-constexpr std::string_view kEnabledConfigKey = "enabled";
+constexpr std::string_view kGameplayEnabledConfigKey = "enabled";
+constexpr std::string_view kMenuEnabledConfigKey = "menu_enabled";
 constexpr std::string_view kOpacityConfigKey = "opacity";
 constexpr std::string_view kBrightnessConfigKey = "brightness";
 constexpr std::string_view kContrastConfigKey = "contrast";
@@ -54,8 +56,10 @@ struct CameraState {
   ::UnityEngine::Color backgroundColor;
 };
 
-bool passthroughEnabled = true;
+bool gameplayPassthroughEnabled = true;
+bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
 bool inLevel = false;
+bool inMainMenu = false;
 bool bsmlRegistered = false;
 int sceneRefreshPasses = 0;
 bool passthroughUnsupportedLogged = false;
@@ -91,17 +95,21 @@ std::vector<CameraState> changedCameras;
 // actual Environment root. Do not globally disable Renderer components.
 // Never destroy Unity objects: scene installers may retain references to them.
 std::vector<::UnityW<::UnityEngine::GameObject>> hiddenSceneObjects;
+// Separate from the game environment objects: menu cleanup is explicit, reversible
+// and uses only verified object names. Never hide a menu parent or global Renderer.
+std::vector<::UnityW<::UnityEngine::GameObject>> hiddenMenuObjects;
+int menuDiscoveryLogBudget = 36;
 struct HudTransformState {
   ::UnityW<::UnityEngine::Transform> transform;
   ::UnityEngine::Vector3 originalPosition;
 };
 std::vector<HudTransformState> modifiedHudTransforms;
-bool hideSceneObjects = true;
-bool useLinkinParkHud = true;
 int environmentCleanupDelayFrames = 0;
 
 
-bool EffectShouldRun() { return passthroughEnabled && inLevel; }
+bool EffectShouldRun() {
+  return (inLevel && gameplayPassthroughEnabled) || (!inLevel && inMainMenu && menuPassthroughEnabled);
+}
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
 
@@ -370,7 +378,7 @@ std::string ObjectName(::UnityEngine::Object* object) {
 }
 
 bool ReadEnabledConfig() {
-    return getModConfig().Enabled.GetValue();
+    return getModConfig().Enabled.GetValue(); // Preserve legacy "enabled" as gameplay enable
 }
 
 float ReadFloatConfig(std::string_view key, float fallback, float minValue, float maxValue) {
@@ -382,8 +390,12 @@ float ReadFloatConfig(std::string_view key, float fallback, float minValue, floa
     return std::clamp(value, minValue, maxValue);
 }
 
-void WriteEnabledConfig(bool value) {
+void WriteGameplayEnabledConfig(bool value) {
     getModConfig().Enabled.SetValue(value);
+}
+
+void WriteMenuEnabledConfig(bool value) {
+    getModConfig().MenuEnabled.SetValue(value);
 }
 
 void WriteFloatConfig(std::string_view key, float value) {
@@ -392,6 +404,9 @@ void WriteFloatConfig(std::string_view key, float value) {
     else if (key == kContrastConfigKey) getModConfig().Contrast.SetValue(value);
     else if (key == kSaturationConfigKey) getModConfig().Saturation.SetValue(value);
 }
+
+std::string ToLower(std::string value);
+std::string ObjectName(::UnityEngine::Object* object);
 
 bool IsTrackedCamera(::UnityEngine::Camera* camera) {
   for (auto& state : changedCameras) {
@@ -402,13 +417,24 @@ bool IsTrackedCamera(::UnityEngine::Camera* camera) {
   return false;
 }
 
-void MakeCameraClearsTransparent() {
+void MakeCameraClearsTransparent(bool menuMode = false) {
   auto cameras = ::UnityEngine::Camera::get_allCameras();
   for (auto camera : cameras) {
     if (!camera) {
       continue;
     }
 
+    if (menuMode) {
+      // Overlay/UI cameras must retain their depth-only/no-clear behavior,
+      // otherwise transparent clearing could erase the menu UI.
+      auto flags = camera->get_clearFlags();
+      if (flags == ::UnityEngine::CameraClearFlags::Depth ||
+          flags == ::UnityEngine::CameraClearFlags::Nothing) continue;
+      auto name = ToLower(ObjectName(camera));
+      if (name.find("ui") != std::string::npos || name.find("canvas") != std::string::npos ||
+          name.find("screen") != std::string::npos || name.find("overlay") != std::string::npos)
+        continue;
+    }
     auto* rawCamera = static_cast<::UnityEngine::Camera*>(camera);
     if (!IsTrackedCamera(rawCamera)) {
       changedCameras.push_back({camera, camera->get_clearFlags(), camera->get_backgroundColor()});
@@ -503,7 +529,7 @@ void ApplyEnvironmentAndHudLayout() {
     // Its positioning is intentionally exempt from Linkin Park's flat HUD
     // layout. EnvInfo 0.12.8 identifies FlyingGameHUD only in Glass Desert.
     const bool isGlassDesertHud = ObjectName(candidate) == "FlyingGameHUD";
-    if (useLinkinParkHud && !isGlassDesertHud) {
+    if (!isGlassDesertHud) {
       MoveHudPart(candidate, {0.0f, 0.0f, 0.0f});
       for (auto item : transforms) {
         if (!item || item == candidate || !ContainsHudAncestor(item, candidate)) continue;
@@ -518,7 +544,6 @@ void ApplyEnvironmentAndHudLayout() {
       }
     }
 
-    if (!hideSceneObjects) continue;
     for (auto child : transforms) {
       if (!child || child->get_parent() != environment) continue;
       if (child == candidate) continue;
@@ -544,8 +569,8 @@ void ApplyEnvironmentAndHudLayout() {
     }
   }
   if ((hudRoots || objectsHidden) && (objectsHidden || hudParts)) {
-    PaperLogger.info("Environment cleanup: HUD roots={}, positioned={}, deactivated top-level objects={} (hideSceneObjects={}, linkinParkHud={})",
-                     hudRoots, hudParts, objectsHidden, hideSceneObjects, useLinkinParkHud);
+    PaperLogger.info("Environment cleanup: HUD roots={}, positioned={}, deactivated top-level objects={}",
+                     hudRoots, hudParts, objectsHidden);
   }
 }
 
@@ -555,6 +580,84 @@ void RestoreHiddenSceneObjects() {
     if (*it) (*it)->SetActive(true);
   }
   hiddenSceneObjects.clear();
+}
+
+// EnvInfo 0.12.8 documents gameplay environments only, not the main menu.
+// Restrict removal to names that identify individual decorative objects, and
+// never disable a UI/Logo subtree or a structural menu root. Unknown candidates
+// are logged so a later Quest scene dump can refine the allowlist.
+bool IsProtectedMenuHierarchy(::UnityEngine::Transform* item) {
+  for (int depth = 0; item && depth < 32; ++depth, item = item->get_parent()) {
+    const auto name = ToLower(ObjectName(item));
+    if (name.find("logo") != std::string::npos ||
+        name.find("canvas") != std::string::npos ||
+        name.find("screen") != std::string::npos ||
+        name.find("button") != std::string::npos ||
+        name.find("panel") != std::string::npos ||
+        name.find("flowcoordinator") != std::string::npos ||
+        name.find("viewcontroller") != std::string::npos ||
+        name.find("settings") != std::string::npos ||
+        name == "ui" || name == "uiroot") return true;
+  }
+  return false;
+}
+
+bool IsExplicitMenuDecorationName(std::string_view name) {
+  static constexpr std::array<std::string_view, 16> allow = {
+      "Floor", "MenuFloor", "MenuFloorGeometry", "FloorGeometry",
+      "FloatingNote", "FloatingNotes", "FlyingNote", "FlyingNotes",
+      "MenuNote", "MenuNotes", "FloatingNotesContainer", "FloatingNotesRoot",
+      "Note (Clone)", "Note(Clone)", "MenuNote(Clone)", "MenuNote (Clone)"};
+  return std::find(allow.begin(), allow.end(), name) != allow.end();
+}
+
+bool MenuObjectAlreadyHidden(::UnityEngine::GameObject* object) {
+  for (auto const& tracked : hiddenMenuObjects)
+    if (tracked && static_cast<::UnityEngine::GameObject*>(tracked) == object) return true;
+  return false;
+}
+
+void ApplyMenuDecorationsCleanup() {
+  if (inLevel || !inMainMenu || !menuPassthroughEnabled) return;
+  const auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+  int removed = 0, possible = 0;
+  for (auto item : transforms) {
+    if (!item || IsProtectedMenuHierarchy(item)) continue;
+    auto go = item->get_gameObject();
+    if (!go || !go->get_activeSelf() || MenuObjectAlreadyHidden(go)) continue;
+    const auto name = ObjectName(item);
+    if (IsExplicitMenuDecorationName(name)) {
+      // Disabling a *specific* decoration rather than its containing environment
+      // preserves the menu UI, the Beat Saber logo and all scene initialization.
+      go->SetActive(false);
+      hiddenMenuObjects.push_back(go);
+      ++removed;
+      PaperLogger.info("Menu decoration disabled: {}", name);
+    } else if (menuDiscoveryLogBudget > 0) {
+      const auto lower = ToLower(name);
+      if (lower.find("floor") != std::string::npos ||
+          lower.find("floating") != std::string::npos ||
+          lower.find("flyingnote") != std::string::npos ||
+          lower.find("decorative") != std::string::npos ||
+          lower.find("note") != std::string::npos) {
+        --menuDiscoveryLogBudget;
+        ++possible;
+        auto parent = item->get_parent();
+        PaperLogger.info("Menu cleanup candidate NOT touched: {} (parent={})", name,
+                         parent ? ObjectName(parent) : "<root>");
+      }
+    }
+  }
+  if (removed || possible) {
+    PaperLogger.info("Menu cleanup summary: disabled={} candidateNamesLogged={} tracked={}",
+                     removed, possible, hiddenMenuObjects.size());
+  }
+}
+
+void RestoreHiddenMenuObjects() {
+  for (auto it = hiddenMenuObjects.rbegin(); it != hiddenMenuObjects.rend(); ++it)
+    if (*it) (*it)->SetActive(true);
+  hiddenMenuObjects.clear();
 }
 
 void SetOvrManagerPassthroughEnabled(bool enabled) {
@@ -756,8 +859,14 @@ void ApplyEffectIfNeeded() {
 
   // Transparent clearing is part of passthrough compositing, not environment
   // removal. The EnvInfo-scoped object deactivation below is the only removal path.
-  MakeCameraClearsTransparent();
-  if (environmentCleanupDelayFrames == 0) ApplyEnvironmentAndHudLayout();
+  MakeCameraClearsTransparent(!inLevel);
+  if (inLevel) {
+    // Original gameplay behavior, including Glass Desert's HUD exemption.
+    if (environmentCleanupDelayFrames == 0) ApplyEnvironmentAndHudLayout();
+  } else {
+    // Menu-only cleanup: no gameplay environment/HUD traversal here.
+    ApplyMenuDecorationsCleanup();
+  }
   LogPassthroughLayerState("after applying passthrough effect");
   TryCreateOverlayLayerDirectly("ApplyEffectIfNeeded");
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
@@ -767,12 +876,16 @@ void DisableEffect() {
   SetPassthroughVisible(false);
   RestoreCameraClears();
   RestoreHiddenSceneObjects();
+  RestoreHiddenMenuObjects();
   RestoreHudLayout();
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
 }
 
 void EnterLevel() {
+  // Disable the menu effect before taking snapshots of gameplay cameras.
+  DisableEffect();
+  inMainMenu = false;
   inLevel = true;
   environmentCleanupDelayFrames = 3;
   sceneRefreshPasses = 12;
@@ -788,6 +901,23 @@ void EnterLevel() {
 void ExitLevel() {
   DisableEffect();
   inLevel = false;
+  // Wait for actual MainMenuViewController activation before touching menu UI.
+  inMainMenu = false;
+}
+
+void EnterMenu() {
+  if (inLevel) return;
+  inMainMenu = true;
+  if (menuPassthroughEnabled) ApplyEffectIfNeeded();
+}
+
+void RefreshSettingEffect() {
+  if (EffectShouldRun()) {
+    sceneRefreshPasses = 12;
+    ApplyEffectIfNeeded();
+  } else {
+    DisableEffect();
+  }
 }
 
 void RegisterGameplaySetupToggle() {
@@ -815,33 +945,20 @@ void RegisterGameplaySetupToggle() {
             }
           };
 
-          auto toggle = BSML::Lite::CreateToggle(settingsParent, "Passthrough Environment", passthroughEnabled, [](bool value) {
-            passthroughEnabled = value;
-            WriteEnabledConfig(value);
-            if (EffectShouldRun()) {
-              sceneRefreshPasses = 12;
-              ApplyEffectIfNeeded();
-            } else {
-              DisableEffect();
-            }
+          auto gameplayToggle = BSML::Lite::CreateToggle(settingsParent, "Gameplay Passthrough", gameplayPassthroughEnabled, [](bool value) {
+            gameplayPassthroughEnabled = value;
+            WriteGameplayEnabledConfig(value);
+            if (inLevel) RefreshSettingEffect();
           });
+          if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("TransparencyGameplayToggle");
 
-          if (toggle) {
-            toggle->get_gameObject()->set_name("TransparencyPassthroughToggle");
-          }
+          auto menuToggle = BSML::Lite::CreateToggle(settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
+            menuPassthroughEnabled = value;
+            WriteMenuEnabledConfig(value);
+            if (!inLevel && inMainMenu) RefreshSettingEffect();
+          });
+          if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
 
-          BSML::Lite::CreateToggle(settingsParent, "Remove Environment Objects", hideSceneObjects, [](bool value) {
-            hideSceneObjects = value;
-            getModConfig().HideSceneObjects.SetValue(value);
-            if (!value) RestoreHiddenSceneObjects();
-            if (EffectShouldRun()) { sceneRefreshPasses = 12; ApplyEffectIfNeeded(); }
-          });
-          BSML::Lite::CreateToggle(settingsParent, "Linkin Park HUD Positions", useLinkinParkHud, [](bool value) {
-            useLinkinParkHud = value;
-            getModConfig().LinkinParkHud.SetValue(value);
-            if (!value) RestoreHudLayout();
-            if (EffectShouldRun()) { sceneRefreshPasses = 12; ApplyEffectIfNeeded(); }
-          });
 
           BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
             passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
@@ -916,6 +1033,14 @@ MAKE_HOOK_MATCH(OVROverlay_SubmitLayer, &::GlobalNamespace::OVROverlay::SubmitLa
   return result;
 }
 
+// Use actual menu activation; do not assume a scene name or rely on unknown
+// menu environment object hierarchies from EnvInfo.
+MAKE_HOOK_MATCH(MainMenuViewController_DidActivate, &::GlobalNamespace::MainMenuViewController::DidActivate, void,
+                ::GlobalNamespace::MainMenuViewController* self, bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
+  MainMenuViewController_DidActivate(self, firstActivation, addedToHierarchy, screenSystemEnabling);
+  EnterMenu();
+}
+
 MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::GameplayCoreInstaller::InstallBindings, void, ::GlobalNamespace::GameplayCoreInstaller* self) {
   GameplayCoreInstaller_InstallBindings(self);
   EnterLevel();
@@ -968,9 +1093,8 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   *info = modInfo.to_c();
 
   getModConfig().Init(modInfo);
-  passthroughEnabled = ReadEnabledConfig();
-  hideSceneObjects = getModConfig().HideSceneObjects.GetValue();
-  useLinkinParkHud = getModConfig().LinkinParkHud.GetValue();
+  gameplayPassthroughEnabled = ReadEnabledConfig();
+  menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
   passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
   passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
   passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
@@ -989,6 +1113,7 @@ MOD_EXTERN_FUNC void late_load() noexcept {
 
   PaperLogger.info("Installing hooks...");
 
+  INSTALL_HOOK(PaperLogger, MainMenuViewController_DidActivate);
   INSTALL_HOOK(PaperLogger, GameplayCoreInstaller_InstallBindings);
   INSTALL_HOOK(PaperLogger, EnvironmentSceneSetup_InstallBindings);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_Update);
