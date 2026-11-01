@@ -1,6 +1,25 @@
 # Transparency — Quest 1.45.3 baseline
 
-Port of LazyCoder744's Transparency, targeting **Beat Saber Quest `1.45.3_30054`**. This clean baseline retains the existing passthrough, renderer filtering, and gameplay setup UI logic; no new object-removal or lighting behavior has been added.
+Port of LazyCoder744's Transparency, targeting **Beat Saber Quest `1.45.3_30054`**. Based on the previously confirmed-working 1.45.3 baseline, with experimental environment deactivation and Linkin Park HUD layout options.
+
+## Experimental environment cleanup (v0.2.1)
+
+Based on the **47 scene hierarchies in EnvInfo 0.12.8**. This build keeps the previously working 1.45.3 passthrough, camera handling and GitHub Actions workflow.
+
+With passthrough enabled in a level, it waits three gameplay updates after scene setup, then finds the `Environment` transform by the presence of its immediate HUD child. It **deactivates decorative top-level environment objects**, including PlayersPlace, scenery, lasers and most lighting/particle controllers, rather than merely hiding their renderers. Unity's `GameObject.SetActive(false)` affects components under the object and can change gameplay behavior, so this is experimental. It retains HUD roots and a small set of setup/infrastructure objects: `SceneSetup`, `DecoratorContext`, `LightWithIdManager`, `FakeMirrorSettings`, `FakeMirrorObjectsInstaller`, and `ShaderWarmup`. Some visible objects outside the environment root may still be affected only by the existing baseline renderer filter. It doesn't delete objects.
+
+The HUD layout comes specifically from **`EnvInfo_0.12.8/LinkinParkEnvironment.json`**, NOT LinkinPark2. Named HUD children (energy, left/right, combo, score, multiplier and progress) are moved to LinkinPark local positions, and existing rotations/scales are preserved. This supports BasicGameHUD, NarrowGameHUD, and special wrapper names. **Glass Desert is a 360 environment and its unique `FlyingGameHUD` is explicitly excluded from Linkin Park offsets**; its HUD root and all HUD children keep their original local positions. Environment cleanup still applies in Glass Desert (if enabled).
+
+Two new switches are under the gameplay setup controls:
+
+- `Remove Environment Objects` / `hide_scene_objects` (default **true**). Turning it off restores the deactivated scene objects. The original baseline renderer filter still runs while passthrough is enabled.
+- `Linkin Park HUD Positions` / `linkin_park_hud` (default **true**). Turning it off restores saved local positions.
+
+The original local positions and active state are restored when passthrough is switched off or gameplay exits. No new native hook types were added. Log messages use `transparency` / `Environment cleanup`.
+
+**Not yet compile-tested** in this environment: this is intended for the next GitHub Actions build. Test the menu, note spawning, pause/resume, and all gameplay variants. If deactivating an environment manager causes issues, turn off Remove Environment Objects and send the log.
+
+Reference data: `docs/LinkinPark-HUD-reference.json` and `docs/HUD-coverage-report.json`.
 
 ## Build
 
@@ -19,7 +38,7 @@ The resulting package is `Transparency.qmod`. Source-level changes for 1.45.3 in
 
 `.github/workflows/build.yml` runs on every branch push, pull request and manual dispatch. After pushing this project to GitHub, open **Actions → Transparency Quest 1.45.3 build**. If the build passes, download the QMOD from its artifacts. Debug and stripped libraries are provided separately.
 
-**Status:** This source is prepared for compilation, but the Android NDK/QPM dependencies are not available in the current local environment. The first GitHub Actions run is the actual cross-compile test; source compatibility and on-headset operation are not yet verified.
+**Status:** The earlier v0.2.0 baseline was confirmed by the user to build and launch. The new v0.2.1 environment/HUD changes have not been built or tested here; GitHub Actions remains the compilation check.
 
 ## Quest permissions
 

@@ -8,4 +8,6 @@ DECLARE_CONFIG(ModConfig) {
     CONFIG_VALUE(Brightness, float, "brightness", -0.20f);
     CONFIG_VALUE(Contrast, float, "contrast", 0.45f);
     CONFIG_VALUE(Saturation, float, "saturation", -0.50f);
+    CONFIG_VALUE(HideSceneObjects, bool, "hide_scene_objects", true);
+    CONFIG_VALUE(LinkinParkHud, bool, "linkin_park_hud", true);
 };

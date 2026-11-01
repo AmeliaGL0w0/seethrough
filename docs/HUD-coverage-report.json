@@ -1,0 +1,663 @@
+[
+  {
+    "env": "BigMirrorEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "BillieEnvironment",
+    "hud_root": "BasicGameHUDBillie",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "BritneyEnvironment",
+    "hud_root": "BasicGameHUD_Britney",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "BTSEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "ColdplayEnvironment",
+    "hud_root": "BasicGameHUD_Template",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "ColliderEnvironment",
+    "hud_root": "ColliderHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "CrabRaveEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "DaftPunkEnvironment",
+    "hud_root": "DaftPunkHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "DefaultEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "Dragons2Environment",
+    "hud_root": "Dragons2HUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "DragonsEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "EDMEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "FitBeatEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "GagaEnvironment",
+    "hud_root": "GagaBasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "GlassDesertEnvironment",
+    "hud_root": "FlyingGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": [
+      "LeftPanel",
+      "RightPanel"
+    ],
+    "linkin_park_hud_override": false,
+    "reason": "360-degree environment; retain native FlyingGameHUD positions"
+  },
+  {
+    "env": "GreenDayEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "GreenDayGrenadeEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "GridEnvironment",
+    "hud_root": "BasicGameHUD_Template",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "Halloween2Environment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "HalloweenEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "HipHopEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "InterscopeEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "KaleidoscopeEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "KDAEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "LatticeEnvironment",
+    "hud_root": "LatticeHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "LinkinPark2Environment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "LinkinParkEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "LizzoEnvironment",
+    "hud_root": "LizzoHUDWrapper",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "MetallicaEnvironment",
+    "hud_root": "BasicGameHUD_Template",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "Monstercat2Environment",
+    "hud_root": "BasicGameHUD_Template",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "MonstercatEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "NiceEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "OriginsEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "Panic2Environment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "PanicEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "ProdigyEnvironment",
+    "hud_root": "BasicGameHUD_Template",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "PyroEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "QueenEnvironment",
+    "hud_root": "NarrowGameHUDVariant",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "RocketEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "RockMixtapeEnvironment",
+    "hud_root": "RockGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "SkrillexEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "TheRollingStonesEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "TheSecondEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "TheWeekndEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "TimbalandEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "TriangleEnvironment",
+    "hud_root": "BasicGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  },
+  {
+    "env": "WeaveEnvironment",
+    "hud_root": "NarrowGameHUD",
+    "matched_offsets": [
+      "EnergyPanel",
+      "LeftPanel",
+      "RightPanel",
+      "ComboPanel",
+      "ScoreCanvas",
+      "MultiplierCanvas",
+      "SongProgressCanvas"
+    ],
+    "missing_offsets": []
+  }
+]

@@ -1,0 +1,47 @@
+{
+  "source": "EnvInfo_0.12.8/LinkinParkEnvironment.json (original, NOT LinkinPark2Environment)",
+  "hudRoot": "NarrowGameHUD",
+  "localPositions": {
+    "NarrowGameHUD": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "EnergyPanel": [
+      0.0,
+      0.0,
+      6.5
+    ],
+    "LeftPanel": [
+      -2.0,
+      0.4,
+      7.0
+    ],
+    "ComboPanel": [
+      0.0,
+      1.303,
+      0.0
+    ],
+    "ScoreCanvas": [
+      0.0,
+      0.4,
+      0.0
+    ],
+    "RightPanel": [
+      2.0,
+      0.4,
+      7.0
+    ],
+    "MultiplierCanvas": [
+      0.0,
+      1.3,
+      0.0
+    ],
+    "SongProgressCanvas": [
+      0.0,
+      0.4,
+      -0.0100002289
+    ]
+  },
+  "note": "These are local positions relative to the existing HUD hierarchy; preserve each environment-specific HUD prefab and adjust corresponding transforms by name."
+}

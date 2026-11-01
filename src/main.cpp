@@ -114,6 +114,19 @@ float passthroughSaturation = kDefaultPassthroughSaturation;
 std::vector<CameraState> changedCameras;
 std::vector<::UnityW<::UnityEngine::Renderer>> hiddenRenderers;
 
+// Reversible environment cleanup: never destroy Unity objects, because the scene
+// installers and gameplay systems may still hold references to them.
+std::vector<::UnityW<::UnityEngine::GameObject>> hiddenSceneObjects;
+struct HudTransformState {
+  ::UnityW<::UnityEngine::Transform> transform;
+  ::UnityEngine::Vector3 originalPosition;
+};
+std::vector<HudTransformState> modifiedHudTransforms;
+bool hideSceneObjects = true;
+bool useLinkinParkHud = true;
+int environmentCleanupDelayFrames = 0;
+
+
 bool EffectShouldRun() { return passthroughEnabled && inLevel; }
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
@@ -539,6 +552,132 @@ void RestoreHiddenRenderers() {
   hiddenRenderers.clear();
 }
 
+// Extracted from EnvInfo 0.12.8's original LinkinParkEnvironment.json.
+// Match existing named Transform children, not LinkinPark2's newer HUD root.
+// Adjust positions only: prefab-specific rotations/scales and UI controllers stay intact.
+bool LinkinParkPositionForHudPart(std::string_view name, ::UnityEngine::Vector3& out) {
+  struct Part { std::string_view name; float x, y, z; };
+  static constexpr Part positions[] = {
+      {"EnergyPanel",        0.0f, 0.0f, 6.5f},
+      {"LeftPanel",         -2.0f, 0.4f, 7.0f},
+      {"RightPanel",         2.0f, 0.4f, 7.0f},
+      {"ComboPanel",         0.0f, 1.303f, 0.0f},
+      {"ScoreCanvas",        0.0f, 0.4f, 0.0f},
+      {"MultiplierCanvas",   0.0f, 1.3f, 0.0f},
+      {"SongProgressCanvas", 0.0f, 0.4f, -0.0100002289f},
+  };
+  for (const auto& p : positions) {
+    if (p.name == name) { out = {p.x, p.y, p.z}; return true; }
+  }
+  return false;
+}
+
+bool IsHudRootName(std::string_view name) {
+  // EnvInfo contains BasicGameHUD/NarrowGameHUD, but also LatticeHUD,
+  // ColliderHUD, DaftPunkHUD, Dragons2HUD, LizzoHUDWrapper, etc.
+  return ToLower(std::string(name)).find("hud") != std::string::npos;
+}
+
+bool ContainsHudAncestor(::UnityEngine::Transform* candidate, ::UnityEngine::Transform* hud) {
+  for (int i = 0; candidate && i < 32; ++i) {
+    if (candidate == hud) return true;
+    candidate = candidate->get_parent();
+  }
+  return false;
+}
+
+bool AlreadyModifiedHudTransform(::UnityEngine::Transform* transform) {
+  for (auto& state : modifiedHudTransforms) {
+    if (state.transform && static_cast<::UnityEngine::Transform*>(state.transform) == transform) return true;
+  }
+  return false;
+}
+
+void MoveHudPart(::UnityEngine::Transform* transform, ::UnityEngine::Vector3 position) {
+  if (!transform) return;
+  if (!AlreadyModifiedHudTransform(transform)) {
+    modifiedHudTransforms.push_back({transform, transform->get_localPosition()});
+  }
+  transform->set_localPosition(position);
+}
+
+void RestoreHudLayout() {
+  for (auto& state : modifiedHudTransforms) {
+    if (state.transform) state.transform->set_localPosition(state.originalPosition);
+  }
+  modifiedHudTransforms.clear();
+}
+
+// The Environment child containing a GameHUD is the scene's actual environment
+// root in EnvInfo. This deliberately avoids manipulating unrelated gameplay
+// hierarchy objects or every GameObject named Environment globally.
+void ApplyEnvironmentAndHudLayout() {
+  auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+  int hudRoots = 0, hudParts = 0, objectsHidden = 0;
+  for (auto candidate : transforms) {
+    if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
+    auto environment = candidate->get_parent();
+    if (!environment || ObjectName(environment) != "Environment") continue;
+    hudRoots++;
+
+    // Glass Desert is a 360-degree environment with a unique FlyingGameHUD.
+    // Its positioning is intentionally exempt from Linkin Park's flat HUD
+    // layout. EnvInfo 0.12.8 identifies FlyingGameHUD only in Glass Desert.
+    const bool isGlassDesertHud = ObjectName(candidate) == "FlyingGameHUD";
+    if (useLinkinParkHud && !isGlassDesertHud) {
+      MoveHudPart(candidate, {0.0f, 0.0f, 0.0f});
+      for (auto item : transforms) {
+        if (!item || item == candidate || !ContainsHudAncestor(item, candidate)) continue;
+        ::UnityEngine::Vector3 pos;
+        if (ObjectName(item).find("GameHUD") != std::string::npos) {
+          MoveHudPart(item, {0.0f, 0.0f, 0.0f});
+          continue;
+        }
+        if (!LinkinParkPositionForHudPart(ObjectName(item), pos)) continue;
+        MoveHudPart(item, pos);
+        hudParts++;
+      }
+    }
+
+    if (!hideSceneObjects) continue;
+    for (auto child : transforms) {
+      if (!child || child->get_parent() != environment) continue;
+      if (child == candidate) continue;
+      const auto name = ObjectName(child);
+      // Preserve game initialization/DI infrastructure. LightWithIdManager
+      // remains alive because gameplay event callbacks may depend on it.
+      // We disable actual lighting and its visual effect objects, not its registry.
+      static constexpr std::array<std::string_view, 6> keep = {
+          "SceneSetup", "DecoratorContext", "LightWithIdManager",
+          "FakeMirrorSettings", "FakeMirrorObjectsInstaller", "ShaderWarmup"};
+      if (std::find(keep.begin(), keep.end(), name) != keep.end() || IsHudRootName(name)) continue;
+      auto gameObject = child->get_gameObject();
+      if (!gameObject || !gameObject->get_activeSelf()) continue;
+      gameObject->SetActive(false);
+      hiddenSceneObjects.push_back(gameObject);
+      objectsHidden++;
+    }
+  }
+  if (!hudRoots) {
+    static int missingHudRootWarnings = 3;
+    if (missingHudRootWarnings-- > 0) {
+      PaperLogger.warn("No environment HUD root located; keeping baseline renderer filtering only for this pass.");
+    }
+  }
+  if ((hudRoots || objectsHidden) && (objectsHidden || hudParts)) {
+    PaperLogger.info("Environment cleanup: HUD roots={}, positioned={}, deactivated top-level objects={} (hideSceneObjects={}, linkinParkHud={})",
+                     hudRoots, hudParts, objectsHidden, hideSceneObjects, useLinkinParkHud);
+  }
+}
+
+void RestoreHiddenSceneObjects() {
+  // Objects may be destroyed when leaving a level. UnityW handles null checks.
+  for (auto it = hiddenSceneObjects.rbegin(); it != hiddenSceneObjects.rend(); ++it) {
+    if (*it) (*it)->SetActive(true);
+  }
+  hiddenSceneObjects.clear();
+}
+
 void SetOvrManagerPassthroughEnabled(bool enabled) {
   if (!enabled && !ovrManagerPassthroughRequested) {
     return;
@@ -738,6 +877,7 @@ void ApplyEffectIfNeeded() {
 
   MakeCameraClearsTransparent();
   HideEnvironmentRenderers();
+  if (environmentCleanupDelayFrames == 0) ApplyEnvironmentAndHudLayout();
   LogPassthroughLayerState("after applying passthrough effect");
   TryCreateOverlayLayerDirectly("ApplyEffectIfNeeded");
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
@@ -747,11 +887,15 @@ void DisableEffect() {
   SetPassthroughVisible(false);
   RestoreCameraClears();
   RestoreHiddenRenderers();
+  RestoreHiddenSceneObjects();
+  RestoreHudLayout();
+  environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
 }
 
 void EnterLevel() {
   inLevel = true;
+  environmentCleanupDelayFrames = 3;
   sceneRefreshPasses = 12;
   passthroughLayerStateLogsRemaining = 8;
   directOverlayCreateAttemptsRemaining = 24;
@@ -806,6 +950,19 @@ void RegisterGameplaySetupToggle() {
           if (toggle) {
             toggle->get_gameObject()->set_name("TransparencyPassthroughToggle");
           }
+
+          BSML::Lite::CreateToggle(settingsParent, "Remove Environment Objects", hideSceneObjects, [](bool value) {
+            hideSceneObjects = value;
+            getModConfig().HideSceneObjects.SetValue(value);
+            if (!value) RestoreHiddenSceneObjects();
+            if (EffectShouldRun()) { sceneRefreshPasses = 12; ApplyEffectIfNeeded(); }
+          });
+          BSML::Lite::CreateToggle(settingsParent, "Linkin Park HUD Positions", useLinkinParkHud, [](bool value) {
+            useLinkinParkHud = value;
+            getModConfig().LinkinParkHud.SetValue(value);
+            if (!value) RestoreHudLayout();
+            if (EffectShouldRun()) { sceneRefreshPasses = 12; ApplyEffectIfNeeded(); }
+          });
 
           BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
             passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
@@ -888,6 +1045,7 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
 MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::EnvironmentSceneSetup::InstallBindings, void, ::GlobalNamespace::EnvironmentSceneSetup* self) {
   EnvironmentSceneSetup_InstallBindings(self);
   if (inLevel) {
+    environmentCleanupDelayFrames = 3;
     sceneRefreshPasses = 12;
     ApplyEffectIfNeeded();
   }
@@ -895,6 +1053,11 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::StandardLevelGameplayManager::Update, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   StandardLevelGameplayManager_Update(self);
+
+  if (environmentCleanupDelayFrames > 0 && --environmentCleanupDelayFrames == 0 && EffectShouldRun()) {
+    sceneRefreshPasses = 12;
+    ApplyEffectIfNeeded();
+  }
 
   if (sceneRefreshPasses > 0) {
     sceneRefreshPasses--;
@@ -927,6 +1090,8 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 
   getModConfig().Init(modInfo);
   passthroughEnabled = ReadEnabledConfig();
+  hideSceneObjects = getModConfig().HideSceneObjects.GetValue();
+  useLinkinParkHud = getModConfig().LinkinParkHud.GetValue();
   passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
   passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
   passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
