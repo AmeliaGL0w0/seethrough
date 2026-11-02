@@ -1693,7 +1693,7 @@ void RegisterGameplaySetupToggle() {
           hslModeGroup = hslLayout ? hslLayout->get_gameObject() : nullptr;
           if (hslLayout) {
             auto p = hslLayout->get_transform();
-            BSML::Lite::CreateSliderSetting(p, "Hue", 1.0f, colorSettings.hslHue, -180.0f, 180.0f, 5.0f, true, {0, 0}, [changeColor](float v) {
+            BSML::Lite::CreateSliderSetting(p, "Hue", 1.0f, colorSettings.hslHue, -180.0f, 180.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.hslHue = std::clamp(v, -180.0f, 180.0f);
               getModConfig().HslHue.SetValue(colorSettings.hslHue);
               changeColor();
@@ -1714,7 +1714,7 @@ void RegisterGameplaySetupToggle() {
           hsvModeGroup = hsvLayout ? hsvLayout->get_gameObject() : nullptr;
           if (hsvLayout) {
             auto p = hsvLayout->get_transform();
-            BSML::Lite::CreateSliderSetting(p, "Hue", 1.0f, colorSettings.hsvHue, -180.0f, 180.0f, 5.0f, true, {0, 0}, [changeColor](float v) {
+            BSML::Lite::CreateSliderSetting(p, "Hue", 1.0f, colorSettings.hsvHue, -180.0f, 180.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.hsvHue = std::clamp(v, -180.0f, 180.0f);
               getModConfig().HsvHue.SetValue(colorSettings.hsvHue);
               changeColor();
