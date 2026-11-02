@@ -527,6 +527,33 @@ bool ContainsHudAncestor(::UnityEngine::Transform* candidate, ::UnityEngine::Tra
   return false;
 }
 
+// Campaign HUDs aren't always direct children of Environment. Preserve any
+// direct environment branch containing HUD/UI descendants, not just children
+// whose OWN name contains "HUD". Otherwise hiding a container also hides
+// its HUD, even though the child HUD GameObject was never deactivated.
+bool IsGameplayUIName(std::string_view name) {
+  const std::string lower = ToLower(std::string(name));
+  return lower.find("hud") != std::string::npos ||
+         lower.find("canvas") != std::string::npos ||
+         lower.find("score") != std::string::npos ||
+         lower.find("multiplier") != std::string::npos ||
+         lower.find("songprogress") != std::string::npos ||
+         lower.find("energypanel") != std::string::npos ||
+         lower.find("combopanel") != std::string::npos ||
+         lower == "ui" || lower == "uiroot";
+}
+
+template <class Transforms>
+bool ContainsGameplayUI(::UnityEngine::Transform* branch, Transforms const& transforms) {
+  if (!branch) return false;
+  if (IsGameplayUIName(ObjectName(branch))) return true;
+  for (auto item : transforms) {
+    if (!item || !IsGameplayUIName(ObjectName(item))) continue;
+    if (ContainsHudAncestor(item, branch)) return true;
+  }
+  return false;
+}
+
 bool AlreadyModifiedHudTransform(::UnityEngine::Transform* transform) {
   for (auto& state : modifiedHudTransforms) {
     if (state.transform && static_cast<::UnityEngine::Transform*>(state.transform) == transform) return true;
@@ -604,8 +631,17 @@ void ApplyEnvironmentAndHudLayout() {
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
   for (auto candidate : transforms) {
     if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
+    // Find the nearest Environment ancestor. Campaign can nest its HUD inside
+    // another container instead of placing it directly under Environment.
+    // Only process the outermost HUD root to avoid moving its nested HUD twice.
     auto environment = candidate->get_parent();
-    if (!environment || ObjectName(environment) != "Environment") continue;
+    bool nestedWithinAnotherHud = false;
+    for (int depth = 0; environment && depth < 20 &&
+                         ObjectName(environment) != "Environment"; ++depth) {
+      if (IsHudRootName(ObjectName(environment))) nestedWithinAnotherHud = true;
+      environment = environment->get_parent();
+    }
+    if (!environment || nestedWithinAnotherHud) continue;
     hudRoots++;
 
     // Glass Desert is a 360-degree environment with a unique FlyingGameHUD.
@@ -637,7 +673,11 @@ void ApplyEnvironmentAndHudLayout() {
       static constexpr std::array<std::string_view, 6> keep = {
           "SceneSetup", "DecoratorContext", "LightWithIdManager",
           "FakeMirrorSettings", "FakeMirrorObjectsInstaller", "ShaderWarmup"};
-      if (std::find(keep.begin(), keep.end(), name) != keep.end() || IsHudRootName(name)) continue;
+      if (std::find(keep.begin(), keep.end(), name) != keep.end() ||
+          ContainsGameplayUI(child, transforms)) {
+        // Preserve nested Campaign HUD/score panels and their parent branches.
+        continue;
+      }
       auto gameObject = child->get_gameObject();
       if (!gameObject || !gameObject->get_activeSelf()) continue;
       gameObject->SetActive(false);
@@ -653,14 +693,21 @@ void ApplyEnvironmentAndHudLayout() {
   for (auto tutorialRoot : transforms) {
     if (!tutorialRoot || ObjectName(tutorialRoot) != "Environment") continue;
     bool hasBackColumns = false, hasFloor = false, hasSceneSetup = false;
+    bool hasBuildings = false, hasPlayersPlace = false;
+    ::UnityEngine::Transform* floorTransform = nullptr;
     for (auto child : transforms) {
       if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
       auto name = ObjectName(child);
       if (name == "BackColumns") hasBackColumns = true;
-      else if (name == "Floor") hasFloor = true;
+      else if (name == "Floor") { hasFloor = true; floorTransform = child; }
       else if (name == "SceneSetup") hasSceneSetup = true;
+      else if (name == "Buildings") hasBuildings = true;
+      else if (name == "PlayersPlace") hasPlayersPlace = true;
     }
-    if (!hasBackColumns || !hasFloor || !hasSceneSetup) continue;
+    // Tighten identification so a Campaign environment sharing a few object
+    // names doesn't accidentally use Tutorial's broad decoration allowlist.
+    if (!hasBackColumns || !hasFloor || !hasSceneSetup ||
+        !hasBuildings || !hasPlayersPlace) continue;
     int tutorialHidden = 0;
     static constexpr std::array<std::string_view, 8> tutorialKeep = {
         "SceneSetup", "DecoratorContext", "Floor", "LightWithIdManager",
@@ -677,9 +724,24 @@ void ApplyEnvironmentAndHudLayout() {
       go->SetActive(false);
       ++tutorialHidden;
     }
+    // Keep the mirror (including TrackMirrorSetDepth), but no longer keep
+    // the separate visual Construction object within Floor.
+    if (floorTransform) {
+      for (auto floorChild : transforms) {
+        if (!floorChild ||
+            static_cast<::UnityEngine::Transform*>(floorChild->get_parent()) != floorTransform ||
+            ObjectName(floorChild) != "Construction") continue;
+        auto go = floorChild->get_gameObject();
+        if (go && go->get_activeSelf()) {
+          hiddenSceneObjects.push_back(go);
+          go->SetActive(false);
+          ++tutorialHidden;
+        }
+      }
+    }
     if (tutorialHidden) {
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "TUTORIAL_CLEANUP hidden=%d floor=preserved",
+                          "TUTORIAL_CLEANUP hidden=%d floor=mirror-only",
                           tutorialHidden);
     }
   }
@@ -1528,6 +1590,21 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     }
   }
   if (inLevel) {
+    // Campaign Restart recreates EnvironmentSceneSetup while inLevel remains
+    // true. A previous 3-pass fallback budget may be exhausted, leaving the
+    // newly instantiated scenery visible. New environment objects invalidate
+    // references from the old environment; never dereference them here.
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LIFECYCLE environment setup in session=%d: refresh cleanup; oldSceneObjects=%zu oldHud=%zu oldCameras=%zu",
+                        gameplaySessionId, hiddenSceneObjects.size(),
+                        modifiedHudTransforms.size(), changedCameras.size());
+    hiddenSceneObjects.clear();
+    modifiedHudTransforms.clear();
+    changedCameras.clear();
+    alternativeGameplayCleanupPasses = 0;
+    alternativeGameplayCleanupAttempts = 0;
+    gameplayFallbackTick = 0;
+    ringScanTick = 0;
     environmentCleanupDelayFrames = 3;
     sceneRefreshPasses = 12;
     ApplyEffectIfNeeded();
