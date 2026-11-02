@@ -130,6 +130,15 @@ int gameplaySessionId = 0;
 int gameplayFallbackTick = 0;
 int gameplayFallbackLogBudget = 24;
 bool exitTraceActive = false;
+// Nonstandard gameplay installers (Tutorial) can finish EnvironmentSceneSetup
+// while the menu hierarchy is still alive. Defer entering gameplay until it
+// has disappeared for several frames and a standard installer hasn't arrived.
+bool pendingAlternativeGameplay = false;
+int pendingAlternativeMenuAbsentSamples = 0;
+// Campaign uses another gameplay manager and can return without hitting the
+// StandardLevelGameplayManager exit hooks. Only recover after we have actually
+// observed the menu disappear during this gameplay session.
+bool gameplaySawMenuDisappear = false;
 
 
 bool EffectShouldRun() {
@@ -1076,6 +1085,9 @@ void EnterLevel(char const* source) {
   ++gameplaySessionId;
   gameplayFallbackTick = 0;
   gameplayFallbackLogBudget = 24;
+  pendingAlternativeGameplay = false;
+  pendingAlternativeMenuAbsentSamples = 0;
+  gameplaySawMenuDisappear = false;
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnterLevel begin source=%s session=%d menu=%d sceneTracked=%zu cameras=%zu",
                       source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
@@ -1140,6 +1152,9 @@ void ExitLevel(char const* source) {
   exitTraceActive = false;
   inLevel = false;
   inMainMenu = false;
+  pendingAlternativeGameplay = false;
+  pendingAlternativeMenuAbsentSamples = 0;
+  gameplaySawMenuDisappear = false;
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "EXIT_TRACE cleanup complete source=%s session=%d", source, gameplaySessionId);
 }
@@ -1160,6 +1175,22 @@ void EnterMenu() {
                         "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
   }
   if (menuPassthroughEnabled) ApplyEffectIfNeeded();
+}
+
+// Recovery shared by menu ticker and settings callbacks. Campaign (or other
+// nonstandard modes) can return to the menu without StandardLevelGameplayManager
+// calling OnDestroy/HandleSongDidFinish, leaving inLevel=true incorrectly.
+bool RecoverStaleGameplayMenu(char const* source) {
+  if (!inLevel || !IsActualMenuSceneLoaded()) return false;
+  auto standardManager =
+      ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::StandardLevelGameplayManager*>(true);
+  if (standardManager) return false; // Normal Solo exit hooks own this path.
+  __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                      "LIFECYCLE recovering stale gameplay state source=%s session=%d menuSeenAbsent=%d",
+                      source, gameplaySessionId, gameplaySawMenuDisappear);
+  ExitLevel(source);
+  EnterMenu();
+  return true;
 }
 
 void RefreshSettingEffect() {
@@ -1197,6 +1228,7 @@ void RegisterGameplaySetupToggle() {
           };
 
           auto gameplayToggle = BSML::Lite::CreateToggle(settingsParent, "Gameplay Passthrough", gameplayPassthroughEnabled, [](bool value) {
+            RecoverStaleGameplayMenu("GameplayToggleRecovery");
             gameplayPassthroughEnabled = value;
             WriteGameplayEnabledConfig(value);
             if (inLevel) RefreshSettingEffect();
@@ -1204,6 +1236,7 @@ void RegisterGameplaySetupToggle() {
           if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("TransparencyGameplayToggle");
 
           auto menuToggle = BSML::Lite::CreateToggle(settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
+            RecoverStaleGameplayMenu("MenuToggleRecovery");
             menuPassthroughEnabled = value;
             WriteMenuEnabledConfig(value);
             __android_log_print(ANDROID_LOG_INFO, "Transparency",
@@ -1269,9 +1302,21 @@ void RegisterGameplaySetupToggle() {
 
 void SeeThroughRuntime::MenuTicker::Update() {
   if (inLevel) {
+    // Inspect scene presence independently of enabled options. An alternative
+    // gameplay manager may not invoke StandardLevelGameplayManager::OnDestroy.
+    ++gameplayFallbackTick;
+    if ((gameplayFallbackTick % 12) == 0) {
+      const bool menuLoaded = IsActualMenuSceneLoaded();
+      if (!menuLoaded) gameplaySawMenuDisappear = true;
+      if (menuLoaded && gameplaySawMenuDisappear) {
+        // The menu hierarchy reappeared after gameplay. Recover even if its
+        // MainMenuViewController did not activate (e.g. Campaign menus).
+        if (RecoverStaleGameplayMenu("MenuHierarchyReturned")) return;
+      }
+    }
     // Alternative gameplay managers may lack StandardLevelGameplayManager
-    // updates; maintain the underlay in a bounded fallback.
-    if (++gameplayFallbackTick % 30 != 0) return;
+    // updates. Maintain the underlay in a bounded fallback, not every frame.
+    if (gameplayFallbackTick % 30 != 0) return;
     const bool hasStandardManager = static_cast<bool>(
         ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::StandardLevelGameplayManager*>(true));
     if (gameplayFallbackLogBudget > 0) {
@@ -1290,17 +1335,29 @@ void SeeThroughRuntime::MenuTicker::Update() {
     }
     return;
   }
-  if (!menuPassthroughEnabled) return;
 
-  // Look for the Unity scene every few frames, not just the "Solo / Party"
-  // MainMenuViewController activation. This covers all menu sub-screens.
+  // Track the menu scene even if menu passthrough was turned off: it is also
+  // needed to identify nonstandard gameplay starts and restore state.
   if (++menuTickerFrames % 12 == 0) {
     const bool menuLoaded = IsActualMenuSceneLoaded();
     if (menuLoaded != menuSceneLoadedLastReported) {
       menuSceneLoadedLastReported = menuLoaded;
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "MENU_TICKER sceneLoaded=%d inMainMenu=%d", menuLoaded, inMainMenu);
+                          "MENU_TICKER sceneLoaded=%d inMainMenu=%d pendingAlternative=%d",
+                          menuLoaded, inMainMenu, pendingAlternativeGameplay);
     }
+
+    if (pendingAlternativeGameplay && !menuLoaded) {
+      if (++pendingAlternativeMenuAbsentSamples >= 2) {
+        __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                            "LIFECYCLE alternate gameplay menu departed; start fallback");
+        EnterLevel("MenuDepartureAfterEnvironmentSetup");
+        return;
+      }
+    } else if (menuLoaded) {
+      pendingAlternativeMenuAbsentSamples = 0;
+    }
+
     if (menuLoaded && !inMainMenu) EnterMenu();
     else if (!menuLoaded && inMainMenu) {
       DisableEffect();
@@ -1308,14 +1365,11 @@ void SeeThroughRuntime::MenuTicker::Update() {
     }
   }
 
-  if (!EffectShouldRun() || !passthroughLayer) return;
+  if (!menuPassthroughEnabled || !EffectShouldRun() || !passthroughLayer) return;
   auto overlay = GetPassthroughOverlay();
   if (overlay && overlay->get_layerId() != 0) {
-    // Gameplay already submits each frame. Do the same in all menu views.
     SubmitOverlayLayerDirectly("MenuTicker");
   } else if (++menuOverlayRetryFrames % 12 == 0) {
-    // Layer allocation may be delayed by the XR runtime for a few seconds.
-    // Bounded retry windows avoid giving up before Meta assigns a layerId.
     if (directOverlayCreateAttemptsRemaining <= 0) {
       if (menuOverlayRetryCycles >= 3) return;
       ++menuOverlayRetryCycles;
@@ -1388,9 +1442,18 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
                       inLevel);
-  // Nonstandard gameplay installers may skip GameplayCoreInstaller.
-  if (!inLevel && !IsActualMenuSceneLoaded()) {
-    EnterLevel("EnvironmentSceneSetupFallback");
+  // Environment setup can finish before the old menu is unloaded. If the
+  // normal GameplayCoreInstaller fires it wins and clears the pending flag;
+  // otherwise the persistent ticker starts the alternative mode only after
+  // the menu hierarchy genuinely disappears.
+  if (!inLevel) {
+    if (!IsActualMenuSceneLoaded()) {
+      EnterLevel("EnvironmentSceneSetupFallback");
+    } else {
+      pendingAlternativeGameplay = true;
+      pendingAlternativeMenuAbsentSamples = 0;
+      AndroidInfo("LIFECYCLE alternate gameplay pending menu departure");
+    }
   }
   if (inLevel) {
     environmentCleanupDelayFrames = 3;
