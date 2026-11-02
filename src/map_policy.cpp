@@ -1,8 +1,8 @@
 #include "map_policy.hpp"
 
 #include "songcore/shared/SongCore.hpp"
-#include "metacore/shared/game.hpp"
-#include "beatsaber-hook/shared/utils/typedefs-string.hpp"
+#include "metacore-bs/shared/game.hpp"
+#include "beatsaber-hook/shared/api.hpp"
 
 #include <android/log.h>
 #include <algorithm>

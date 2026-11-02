@@ -15,7 +15,6 @@
 #include "songcore/shared/SongLoader/CustomBeatmapLevel.hpp"
 #include "TMPro/TextMeshProUGUI.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Misc.hpp"
-#include "beatsaber-hook/shared/utils/typedefs-string.hpp"
 #include "GlobalNamespace/MainMenuViewController.hpp"
 #include "GlobalNamespace/OVRCameraRig.hpp"
 #include "GlobalNamespace/OVRManager.hpp"
