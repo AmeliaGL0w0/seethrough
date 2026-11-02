@@ -42,6 +42,8 @@
 #include "UnityEngine/Renderer.hpp"
 #include "UnityEngine/Transform.hpp"
 #include "UnityEngine/UI/LayoutElement.hpp"
+#include "UnityEngine/RectTransform.hpp"
+#include "TMPro/TextAlignmentOptions.hpp"
 #include "UnityEngine/Vector3.hpp"
 
 #include <android/log.h>
@@ -1634,13 +1636,16 @@ void RegisterGameplaySetupToggle() {
               });
           if (menuToggle) menuToggle->get_gameObject()->set_name("SeeThroughMenuToggle");
 
-          // A blank text node alone contributes effectively no layout height.
-          // Give every spacer a fixed preferred size so the vertical scroll
-          // container reserves real room between independent setting rows.
+          // Quest BSML's ScrollViewContentContainer has childControlHeight=false.
+          // LayoutElement preferredHeight ALONE is ignored there: the scroll
+          // group's child height is taken from RectTransform.sizeDelta.y.
+          // Set both explicitly so the gaps are visible on the headset.
           auto addSpacer = [settingsParent](float height) {
             auto blank = BSML::Lite::CreateText(settingsParent, " ");
             if (!blank) return;
             blank->set_fontSize(1.0f);
+            auto rect = blank->get_rectTransform();
+            if (rect) rect->set_sizeDelta({0.0f, height});
             auto go = blank->get_gameObject();
             auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
             if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
@@ -1650,7 +1655,7 @@ void RegisterGameplaySetupToggle() {
               layout->set_flexibleHeight(0.0f);
             }
           };
-          addSpacer(5.0f);
+          addSpacer(9.0f);
 
           auto mapOverrideToggle = BSML::Lite::CreateToggle(
               settingsParent, "Allow Passthrough on Modded Maps",
@@ -1664,21 +1669,27 @@ void RegisterGameplaySetupToggle() {
                 "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
           }
 
-          addSpacer(7.0f);
+          addSpacer(11.0f);
           auto header = BSML::Lite::CreateText(settingsParent, "Passthrough customization");
           if (header) {
-            header->set_fontSize(4.5f);
-            // The title itself needs a measured row, not a zero-height label.
+            header->set_fontSize(4.0f);
+            header->set_alignment(::TMPro::TextAlignmentOptions::Center);
+            header->set_enableWordWrapping(false);
+            // Center the heading across a full settings-row width. The
+            // real RectTransform height (not only the LayoutElement) is
+            // essential when using Quest BSML's non-controlling scroll layout.
+            auto rect = header->get_rectTransform();
+            if (rect) rect->set_sizeDelta({84.0f, 11.0f});
             auto go = header->get_gameObject();
             auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
             if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
             if (layout) {
-              layout->set_minHeight(8.0f);
-              layout->set_preferredHeight(8.0f);
+              layout->set_minHeight(11.0f);
+              layout->set_preferredHeight(11.0f);
               layout->set_flexibleHeight(0.0f);
             }
           }
-          addSpacer(3.0f);
+          addSpacer(8.0f);
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.

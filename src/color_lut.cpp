@@ -16,7 +16,10 @@ constexpr int kLutSize = kLutSide * kLutSide * kLutSide;
 SeeThroughColor::Settings settings;
 bool dirty = true;
 int lutUpdates = 0;
-::UnityW<::GlobalNamespace::OVRPassthroughLayer> appliedLayer;
+// Non-owning identity caches: never dereferenced. Track both the Unity
+// layer and the OVR overlay so a newly created overlay reapplies the LUT.
+::GlobalNamespace::OVRPassthroughLayer* appliedLayerPtr = nullptr;
+::GlobalNamespace::OVROverlay* appliedOverlayPtr = nullptr;
 int appliedOverlayId = -1;
 // GC-rooted across scene transitions. The Unity OVR layer also holds this
 // object while the LUT style is active.
@@ -132,6 +135,23 @@ Rgb Transform(Rgb rgb) {
 
 namespace SeeThroughColor {
 void SetSettings(Settings const& incoming) {
+  // BSML slider events can repeatedly report the same value while the user
+  // drags or when a settings view refreshes. Never rebuild/upload an unchanged
+  // LUT just because the callback ran again.
+  const auto same = [](float a, float b) { return std::abs(a - b) < 0.0001f; };
+  if (settings.mode == incoming.mode &&
+      same(settings.rgbRed, incoming.rgbRed) &&
+      same(settings.rgbGreen, incoming.rgbGreen) &&
+      same(settings.rgbBlue, incoming.rgbBlue) &&
+      same(settings.hslHue, incoming.hslHue) &&
+      same(settings.hslSaturation, incoming.hslSaturation) &&
+      same(settings.hslLightness, incoming.hslLightness) &&
+      same(settings.hsvHue, incoming.hsvHue) &&
+      same(settings.hsvSaturation, incoming.hsvSaturation) &&
+      same(settings.hsvValue, incoming.hsvValue) &&
+      same(settings.brightness, incoming.brightness) &&
+      same(settings.contrast, incoming.contrast))
+    return;
   settings = incoming;
   dirty = true;
 }
@@ -142,7 +162,8 @@ void Apply(::GlobalNamespace::OVRPassthroughLayer* layer) {
   layer->set_textureOpacity(1.0f);
   auto overlay = layer->__cordl_internal_get_passthroughOverlay();
   const int overlayId = overlay ? overlay->get_layerId() : -1;
-  if (!dirty && appliedLayer && appliedLayer.operator->() == layer && appliedOverlayId == overlayId)
+  if (!dirty && colorLut && appliedLayerPtr == layer &&
+      appliedOverlayPtr == overlay && appliedOverlayId == overlayId)
     return;
 
   try {
@@ -155,7 +176,8 @@ void Apply(::GlobalNamespace::OVRPassthroughLayer* layer) {
     if (!colorLut) return;
     layer->SetColorLut(colorLut.ptr(), 1.0f);
     layer->SetStyleDirty();
-    appliedLayer = layer;
+    appliedLayerPtr = layer;
+    appliedOverlayPtr = overlay;
     appliedOverlayId = overlayId;
     dirty = false;
     ++lutUpdates;
