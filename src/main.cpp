@@ -1238,7 +1238,7 @@ void EnsureMenuTicker();
 
 void UpdateMapPolicyStatus() {
   if (mapPolicyStatusText)
-    mapPolicyStatusText->set_text(il2cpp_utils::newcsstr(MapPolicy::StatusLine(gameplayPassthroughEnabled)));
+    mapPolicyStatusText->set_text(StringW(MapPolicy::StatusLine(gameplayPassthroughEnabled)));
 }
 
 void EnterLevel(char const* source) {

@@ -150,7 +150,10 @@ namespace MapPolicy {
 void Initialize(bool enabled, void (*statusChanged)()) {
   overrideProtected = enabled;
   onStatusChanged = statusChanged;
-  SongCore::API::LevelSelect::GetLevelWasSelectedEvent().addCallback(OnSelected);
+  SongCore::API::LevelSelect::GetLevelWasSelectedEvent() +=
+      [](SongCore::API::LevelSelect::LevelWasSelectedEventArgs const& event) {
+        OnSelected(event);
+      };
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "MAP_POLICY SongCore selection listener installed, override=%d",
                       overrideProtected);
