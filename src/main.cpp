@@ -26,6 +26,8 @@
 #include "GlobalNamespace/OVRPose.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
 #include "GlobalNamespace/TrackLaneRing.hpp"
+#include "GlobalNamespace/TubeBloomPrePassLightWithId.hpp"
+#include "GlobalNamespace/TubeBloomPrePassLight.hpp"
 #include "GlobalNamespace/BeatmapCharacteristic.hpp"
 #include "GlobalNamespace/BeatLine.hpp"
 #include "GlobalNamespace/TubeBloomPrePassLight.hpp"
@@ -92,10 +94,6 @@ bool inMainMenu = false;
 // EnvironmentSceneSetupData, not a guessed level ID or an object name.
 bool gridEnvironmentActive = false;
 std::string gridEnvironmentName;
-// EnvInfo 0.12.8: GridEnvironment.[0]Environment.[25] through [30].
-// Destruction is intentionally permanent for the loaded gameplay scene.
-bool gridCubeRootsDestroyed = false;
-int gridCubeDestroyAttempts = 0;
 int gridCubeScanBudget = 0;
 int gridCubeScanNumber = 0;
 int gridCubeLogBudget = 0;
@@ -690,10 +688,9 @@ void HideGameplayTrackLaneRings() {
   }
 }
 
-// Alpha.3 deliberately preserves the GridEnvironment GameObjects and their
-// animation / event / FloatFX controllers. Only Renderer.enabled is changed.
-// The exact Quest 1.45.3 hierarchy must be learned from GRID_CUBE_PROBE logs.
-// Do not assume PC naming conventions or a "TP" variant suffix.
+// Alpha.3 preserves all GridEnvironment GameObjects, animation/event/FloatFX
+// controllers. Suppress the MeshRenderers and TubeBloomPrePassLight colors.
+// Exact root names are verified against EnvInfo 0.12.8.
 //
 // Searches are bounded to three setup passes per scene load, never per-frame.
 std::string GridCubePath(::UnityEngine::Transform* item) {
@@ -705,25 +702,24 @@ std::string GridCubePath(::UnityEngine::Transform* item) {
   return path;
 }
 
+// EnvInfo 0.12.8: six direct children of GridEnvironment/Environment,
+// at sibling indices 25-30. Only these exact roots are suppressed.
 enum class GridCubeSide { None, Left, Right, Front };
 
 GridCubeSide GridCubeGroupSide(::UnityEngine::Transform* item) {
-  // Candidates are scoped first to the *loaded GridEnvironment scene*.
-  // Reject any gameplay-related hierarchy even when object names contain
-  // Cube, Left, Right or Front.
-  for (int depth = 0; item && depth < 20; ++depth, item = item->get_parent()) {
-    auto name = ToLower(ObjectName(item));
-    if (name.find("note") != std::string::npos ||
-        name.find("saber") != std::string::npos ||
-        name.find("hud") != std::string::npos ||
-        name.find("score") != std::string::npos ||
-        name.find("obstacle") != std::string::npos ||
-        name.find("player") != std::string::npos) return GridCubeSide::None;
-    const bool cube = name.find("cube") != std::string::npos;
-    if (!cube) continue;
-    if (name.find("left") != std::string::npos) return GridCubeSide::Left;
-    if (name.find("right") != std::string::npos) return GridCubeSide::Right;
-    if (name.find("front") != std::string::npos) return GridCubeSide::Front;
+  // Require a verified root's direct Environment child, rather than
+  // matching generic Cube names in unrelated player/gameplay objects.
+  for (int depth = 0; item && depth < 32; ++depth, item = item->get_parent()) {
+    auto parent = item->get_parent();
+    if (!parent || ObjectName(parent) != "Environment") continue;
+    const auto name = ObjectName(item);
+    if (name == "Cube2dLeft" || name == "Cube2dLeftTP_Variant")
+      return GridCubeSide::Left;
+    if (name == "Cube2dRight" || name == "Cube2dRightTP_Variant")
+      return GridCubeSide::Right;
+    if (name == "Cube2dFront" || name == "Cube2dFrontTP_Variant")
+      return GridCubeSide::Front;
+    return GridCubeSide::None;
   }
   return GridCubeSide::None;
 }
@@ -743,8 +739,6 @@ void ClearGridCubeRendererReferences(char const* reason) {
                       "GRID_CUBE reset refs reason=%s tracked=%zu blockedEnable=%d",
                       reason, gridCubeRenderers.size(), gridCubeEnableSuppressed);
   gridCubeRenderers.clear();
-  gridCubeRootsDestroyed = false;
-  gridCubeDestroyAttempts = 0;
   gridCubeScanNumber = 0;
   gridCubeScanBudget = 3;
   gridCubeLogBudget = 60;
@@ -768,83 +762,33 @@ void RestoreGridCubeVisuals(bool sceneAlreadyUnloaded) {
 }
 
 
-constexpr std::array<std::string_view, 6> kGridCubeRootNames = {
-    "Cube2dFront", "Cube2dFrontTP_Variant",
-    "Cube2dLeft", "Cube2dLeftTP_Variant",
-    "Cube2dRight", "Cube2dRightTP_Variant",
-};
-
-bool IsGridCubeRootName(std::string_view name) {
-  return std::find(kGridCubeRootNames.begin(), kGridCubeRootNames.end(), name) != kGridCubeRootNames.end();
-}
-
-// These six *direct* Environment children are EnvInfo IDs [25] through [30].
-// Unlike renderer suppression, destroying a root also removes its TubeBloom
-// pre-pass laser components and all its inactive FloatFX variants.
-//
-// Resolve by name and parent (not live sibling index, which other mods can
-// shift); require the scene's regular setup markers and all six exact names
-// before making any irreversible changes.
-template <class Transforms>
-void DestroyGridCubeRoots(Transforms const& transforms) {
-  if (!inLevel || !gridEnvironmentActive || !EffectShouldRun() || gridCubeRootsDestroyed)
-    return;
-
-  ++gridCubeDestroyAttempts;
-  for (auto candidate : transforms) {
-    if (!candidate || ObjectName(candidate) != "Environment") continue;
-    std::array<::UnityEngine::GameObject*, 6> roots{};
-    bool hasSceneSetup = false, hasCoreLighting = false;
-    for (auto child : transforms) {
-      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != candidate) continue;
-      const std::string name = ObjectName(child);
-      if (name == "SceneSetup") hasSceneSetup = true;
-      if (name == "CoreLighting") hasCoreLighting = true;
-      for (size_t i = 0; i < kGridCubeRootNames.size(); ++i)
-        if (name == kGridCubeRootNames[i]) roots[i] = child->get_gameObject();
-    }
-    if (!hasSceneSetup || !hasCoreLighting) continue;
-
-    int found = 0;
-    for (auto root : roots) if (root) ++found;
-    if (found != static_cast<int>(roots.size())) {
-      if (gridCubeDestroyAttempts <= 3)
-        __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                            "GRID_CUBE_DESTROY_SKIP attempt=%d matched=%d/6 scene=%s",
-                            gridCubeDestroyAttempts, found, gridEnvironmentName.c_str());
-      continue;
-    }
-
-    // Mark done before deactivation in case a Unity callback re-enters cleanup.
-    gridCubeRootsDestroyed = true;
-    for (size_t i = 0; i < roots.size(); ++i) {
-      auto go = roots[i];
-      if (!go) continue;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "GRID_CUBE_DESTROY index=%zu name=%s scene=%s",
-                          i + 25, kGridCubeRootNames[i].data(), gridEnvironmentName.c_str());
-      // Destroy() is end-of-frame; deactivate now so no bloom can reappear.
-      go->SetActive(false);
-      ::UnityEngine::Object::Destroy(go);
-    }
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "GRID_CUBE_DESTROY_DONE count=6 session=%d", gameplaySessionId);
-    return;
+// The six roots contain gameplay/lighting controllers. Destroying them
+// prevents GridEnvironment from starting. Keep controllers alive and suppress
+// the TubeBloomPrePassLight visual payload instead.
+int SuppressGridCubeBloom() {
+  if (!inLevel || !gridEnvironmentActive || !EffectShouldRun()) return 0;
+  int suppressed = 0;
+  auto lights = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TubeBloomPrePassLightWithId*>(true);
+  for (auto light : lights) {
+    if (!light || GridCubeGroupSide(light->get_transform()) == GridCubeSide::None) continue;
+    auto bloom = light->__cordl_internal_get__tubeBloomPrePassLight();
+    if (!bloom) continue;
+    auto color = bloom->get_color();
+    if (color.a <= 0.0f) continue;
+    color.a = 0.0f;
+    bloom->set_color(color);
+    bloom->Refresh();
+    ++suppressed;
   }
-  if (gridCubeDestroyAttempts <= 3)
-    __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                        "GRID_CUBE_DESTROY_SKIP attempt=%d no verified Environment root",
-                        gridCubeDestroyAttempts);
+  return suppressed;
 }
 
 void HideGridCubeVisuals() {
-  // If the EnvInfo root destruction succeeded there is nothing to suppress.
-  // Keep the earlier bounded renderer fallback for hierarchy mismatches only.
-  if (gridCubeRootsDestroyed) return;
   if (!inLevel || !gridEnvironmentActive || !EffectShouldRun() ||
       gridCubeScanBudget <= 0) return;
   --gridCubeScanBudget;
   ++gridCubeScanNumber;
+  int bloomSuppressed = SuppressGridCubeBloom();
   int discovered = 0, newlyTracked = 0, newlyDisabled = 0;
 
   // Diagnostic paths for GRID-01. We log the actual scene objects rather
@@ -892,8 +836,8 @@ void HideGridCubeVisuals() {
     }
   }
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "GRID_CUBE_SCAN pass=%d discovered=%d newlyTracked=%d newlyDisabled=%d total=%zu left=%d right=%d front=%d remaining=%d",
-                      gridCubeScanNumber, discovered, newlyTracked, newlyDisabled,
+                      "GRID_CUBE_SCAN pass=%d discovered=%d newlyTracked=%d newlyDisabled=%d bloomSuppressed=%d total=%zu left=%d right=%d front=%d remaining=%d",
+                      gridCubeScanNumber, discovered, newlyTracked, newlyDisabled, bloomSuppressed,
                       gridCubeRenderers.size(), gridCubeGroupsLeft, gridCubeGroupsRight,
                       gridCubeGroupsFront, gridCubeScanBudget);
 }
@@ -905,7 +849,6 @@ void HideGridCubeVisuals() {
 // hierarchy objects or every GameObject named Environment globally.
 void ApplyEnvironmentAndHudLayout() {
   auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
-  DestroyGridCubeRoots(transforms);
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
   for (auto candidate : transforms) {
     if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
@@ -945,9 +888,6 @@ void ApplyEnvironmentAndHudLayout() {
       if (!child || child->get_parent() != environment) continue;
       if (child == candidate) continue;
       const auto name = ObjectName(child);
-      // Destroy() is deferred until the frame ends. Do not register the six
-      // doomed cube roots for later SetActive(true) restoration.
-      if (gridCubeRootsDestroyed && gridEnvironmentActive && IsGridCubeRootName(name)) continue;
       // Preserve game initialization/DI infrastructure. LightWithIdManager
       // remains alive because gameplay event callbacks may depend on it.
       // We disable actual lighting and its visual effect objects, not its registry.
@@ -1027,8 +967,8 @@ void ApplyEnvironmentAndHudLayout() {
                           tutorialHidden);
     }
   }
-  // Exact EnvInfo roots are destroyed, including their TubeBloom lasers.
-  // The old renderer-only pass runs solely if exact root verification failed.
+  // Keep all FloatFX / light controller GameObjects alive. Only renderers
+  // and the laser TubeBloomPrePassLight visual outputs are suppressed.
   HideGridCubeVisuals();
   // Component-based discovery also covers instantiated rings that are no longer
   // direct children of GameCore or do not preserve their original clone names.
@@ -1989,6 +1929,18 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
   }
 }
 
+// Grid laser colors are updated by light events (not Renderer.enabled).
+// Intercept only the six EnvInfo cube sets, preserving the event callback and
+// underlying TubeBloomPrePassLightWithId controller lifecycle.
+MAKE_HOOK_MATCH(GridCube_ColorWasSet, &::GlobalNamespace::TubeBloomPrePassLightWithId::ColorWasSet,
+                void, ::GlobalNamespace::TubeBloomPrePassLightWithId* self, ::UnityEngine::Color color) {
+  if (self && inLevel && gridEnvironmentActive && EffectShouldRun() &&
+      GridCubeGroupSide(self->get_transform()) != GridCubeSide::None) {
+    color.a = 0.0f;
+  }
+  GridCube_ColorWasSet(self, color);
+}
+
 // FloatFX may re-enable a renderer when a motion variant activates.
 // Keep its output suppressed without disabling the animation controller
 // or searching the full hierarchy again. Cheap pointer check on set_enabled.
@@ -2111,6 +2063,7 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   INSTALL_HOOK(PaperLogger, GameplayCoreInstaller_InstallBindings);
   INSTALL_HOOK(PaperLogger, EnvironmentSceneSetup_InstallBindings);
   INSTALL_HOOK(PaperLogger, GridCube_Renderer_set_enabled);
+  INSTALL_HOOK(PaperLogger, GridCube_ColorWasSet);
   INSTALL_HOOK(PaperLogger, BeatLine_ManualUpdate);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_Update);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_HandleSongDidFinish);
