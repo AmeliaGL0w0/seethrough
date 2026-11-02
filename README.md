@@ -1,5 +1,18 @@
 # SeeThrough — Quest 1.45.3
 
+## 0.4.0 release candidate
+
+The `seethrough-v0.4.0-rc1` branch consolidates the full alpha1–alpha5
+development history at package version **0.4.0-rc.1**. It includes protected-map
+score policy, 90°/360° BeatLine cleanup, safe GridEnvironment cube/bloom
+suppression, deferred song-finish cleanup, and a redesigned Mods-tab color LUT
+UI (RGB/HSL/HSV and brightness/contrast).
+
+**RC1 needs on-device regression testing.** The manual matrix, including the
+7-second freeze guard log review instead of forced freeze reproduction, is at
+[`docs/0.4.0-rc1-regression.md`](docs/0.4.0-rc1-regression.md).
+The GitHub Actions build checks compilation and QMOD packaging only.
+
 A Passthrough mod for the Quest Standalone version. Let's you toggle passthrough in the main menu and gameplay
 
 ## Menu lifecycle and delayed overlay retry
