@@ -41,6 +41,7 @@
 #include "UnityEngine/Object.hpp"
 #include "UnityEngine/Renderer.hpp"
 #include "UnityEngine/Transform.hpp"
+#include "UnityEngine/UI/LayoutElement.hpp"
 #include "UnityEngine/Vector3.hpp"
 
 #include <android/log.h>
@@ -134,14 +135,21 @@ int directOverlaySubmitFrameIndex = 0;
 int directOverlaySubmitLogsRemaining = 60;
 bool passthroughStyleLogged = false;
 SeeThroughColor::Settings colorSettings{};
-::UnityW<::UnityEngine::GameObject> rgbModeGroup;
-::UnityW<::UnityEngine::GameObject> hslModeGroup;
-::UnityW<::UnityEngine::GameObject> hsvModeGroup;
+// BSML's scrollable settings container lays out direct children correctly.
+ // Nested VerticalLayoutGroups did not reserve height and made all sliders overlap.
+ // Keep the individual slider GameObjects as direct rows; only toggle their visibility.
+std::array<::UnityW<::UnityEngine::GameObject>, 3> rgbModeRows{};
+std::array<::UnityW<::UnityEngine::GameObject>, 3> hslModeRows{};
+std::array<::UnityW<::UnityEngine::GameObject>, 3> hsvModeRows{};
 
 void RefreshModeGroups() {
-  if (rgbModeGroup) rgbModeGroup->SetActive(colorSettings.mode == SeeThroughColor::Mode::RGB);
-  if (hslModeGroup) hslModeGroup->SetActive(colorSettings.mode == SeeThroughColor::Mode::HSL);
-  if (hsvModeGroup) hsvModeGroup->SetActive(colorSettings.mode == SeeThroughColor::Mode::HSV);
+  const auto showRows = [](auto& rows, bool visible) {
+    for (auto& row : rows)
+      if (row) row->SetActive(visible);
+  };
+  showRows(rgbModeRows, colorSettings.mode == SeeThroughColor::Mode::RGB);
+  showRows(hslModeRows, colorSettings.mode == SeeThroughColor::Mode::HSL);
+  showRows(hsvModeRows, colorSettings.mode == SeeThroughColor::Mode::HSV);
 }
 
 ::UnityW<::GlobalNamespace::OVRPassthroughLayer> passthroughLayer;
@@ -1626,8 +1634,23 @@ void RegisterGameplaySetupToggle() {
               });
           if (menuToggle) menuToggle->get_gameObject()->set_name("SeeThroughMenuToggle");
 
-          auto spacer = BSML::Lite::CreateText(settingsParent, " ");
-          if (spacer) spacer->set_fontSize(2.0f);
+          // A blank text node alone contributes effectively no layout height.
+          // Give every spacer a fixed preferred size so the vertical scroll
+          // container reserves real room between independent setting rows.
+          auto addSpacer = [settingsParent](float height) {
+            auto blank = BSML::Lite::CreateText(settingsParent, " ");
+            if (!blank) return;
+            blank->set_fontSize(1.0f);
+            auto go = blank->get_gameObject();
+            auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
+            if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
+            if (layout) {
+              layout->set_minHeight(height);
+              layout->set_preferredHeight(height);
+              layout->set_flexibleHeight(0.0f);
+            }
+          };
+          addSpacer(5.0f);
 
           auto mapOverrideToggle = BSML::Lite::CreateToggle(
               settingsParent, "Allow Passthrough on Modded Maps",
@@ -1641,8 +1664,21 @@ void RegisterGameplaySetupToggle() {
                 "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
           }
 
-          auto header = BSML::Lite::CreateText(settingsParent, "PASSTHROUGH CUSTOMIZATION");
-          if (header) header->set_fontSize(4.0f);
+          addSpacer(7.0f);
+          auto header = BSML::Lite::CreateText(settingsParent, "Passthrough customization");
+          if (header) {
+            header->set_fontSize(4.5f);
+            // The title itself needs a measured row, not a zero-height label.
+            auto go = header->get_gameObject();
+            auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
+            if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
+            if (layout) {
+              layout->set_minHeight(8.0f);
+              layout->set_preferredHeight(8.0f);
+              layout->set_flexibleHeight(0.0f);
+            }
+          }
+          addSpacer(3.0f);
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.
@@ -1668,68 +1704,72 @@ void RegisterGameplaySetupToggle() {
             if (EffectShouldRun()) ApplyPassthroughVisualStyle();
           };
 
-          auto rgbLayout = BSML::Lite::CreateVerticalLayoutGroup(settingsParent);
-          rgbModeGroup = rgbLayout ? rgbLayout->get_gameObject() : nullptr;
-          if (rgbLayout) {
-            auto p = rgbLayout->get_transform();
-            BSML::Lite::CreateSliderSetting(p, "Red", 0.01f, colorSettings.rgbRed, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          // Direct-child slider rows are measured by BSML's scroll layout.
+          // Only one color space is shown at once, without nested height
+          // calculations that previously caused labels/controls to overlap.
+          auto redSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Red", 0.01f, colorSettings.rgbRed, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.rgbRed = std::clamp(v, 0.0f, 2.0f);
               getModConfig().RgbRed.SetValue(colorSettings.rgbRed);
               changeColor();
             });
-            BSML::Lite::CreateSliderSetting(p, "Green", 0.01f, colorSettings.rgbGreen, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          if (redSlider) rgbModeRows[0] = redSlider->get_gameObject();
+
+          auto greenSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Green", 0.01f, colorSettings.rgbGreen, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.rgbGreen = std::clamp(v, 0.0f, 2.0f);
               getModConfig().RgbGreen.SetValue(colorSettings.rgbGreen);
               changeColor();
             });
-            BSML::Lite::CreateSliderSetting(p, "Blue", 0.01f, colorSettings.rgbBlue, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          if (greenSlider) rgbModeRows[1] = greenSlider->get_gameObject();
+
+          auto blueSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Blue", 0.01f, colorSettings.rgbBlue, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.rgbBlue = std::clamp(v, 0.0f, 2.0f);
               getModConfig().RgbBlue.SetValue(colorSettings.rgbBlue);
               changeColor();
             });
-          }
+          if (blueSlider) rgbModeRows[2] = blueSlider->get_gameObject();
 
-          auto hslLayout = BSML::Lite::CreateVerticalLayoutGroup(settingsParent);
-          hslModeGroup = hslLayout ? hslLayout->get_gameObject() : nullptr;
-          if (hslLayout) {
-            auto p = hslLayout->get_transform();
-            BSML::Lite::CreateSliderSetting(p, "Hue", 1.0f, colorSettings.hslHue, -180.0f, 180.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          auto hslHueSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Hue", 1.0f, colorSettings.hslHue, -180.0f, 180.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.hslHue = std::clamp(v, -180.0f, 180.0f);
               getModConfig().HslHue.SetValue(colorSettings.hslHue);
               changeColor();
             });
-            BSML::Lite::CreateSliderSetting(p, "Saturation", 0.01f, colorSettings.hslSaturation, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          if (hslHueSlider) hslModeRows[0] = hslHueSlider->get_gameObject();
+
+          auto hslSaturationSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Saturation", 0.01f, colorSettings.hslSaturation, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.hslSaturation = std::clamp(v, 0.0f, 2.0f);
               getModConfig().HslSaturation.SetValue(colorSettings.hslSaturation);
               changeColor();
             });
-            BSML::Lite::CreateSliderSetting(p, "Lightness", 0.01f, colorSettings.hslLightness, -1.0f, 1.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          if (hslSaturationSlider) hslModeRows[1] = hslSaturationSlider->get_gameObject();
+
+          auto hslLightnessSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Lightness", 0.01f, colorSettings.hslLightness, -1.0f, 1.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.hslLightness = std::clamp(v, -1.0f, 1.0f);
               getModConfig().HslLightness.SetValue(colorSettings.hslLightness);
               changeColor();
             });
-          }
+          if (hslLightnessSlider) hslModeRows[2] = hslLightnessSlider->get_gameObject();
 
-          auto hsvLayout = BSML::Lite::CreateVerticalLayoutGroup(settingsParent);
-          hsvModeGroup = hsvLayout ? hsvLayout->get_gameObject() : nullptr;
-          if (hsvLayout) {
-            auto p = hsvLayout->get_transform();
-            BSML::Lite::CreateSliderSetting(p, "Hue", 1.0f, colorSettings.hsvHue, -180.0f, 180.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          auto hsvHueSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Hue", 1.0f, colorSettings.hsvHue, -180.0f, 180.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.hsvHue = std::clamp(v, -180.0f, 180.0f);
               getModConfig().HsvHue.SetValue(colorSettings.hsvHue);
               changeColor();
             });
-            BSML::Lite::CreateSliderSetting(p, "Saturation", 0.01f, colorSettings.hsvSaturation, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          if (hsvHueSlider) hsvModeRows[0] = hsvHueSlider->get_gameObject();
+
+          auto hsvSaturationSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Saturation", 0.01f, colorSettings.hsvSaturation, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.hsvSaturation = std::clamp(v, 0.0f, 2.0f);
               getModConfig().HsvSaturation.SetValue(colorSettings.hsvSaturation);
               changeColor();
             });
-            BSML::Lite::CreateSliderSetting(p, "Value", 0.01f, colorSettings.hsvValue, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+          if (hsvSaturationSlider) hsvModeRows[1] = hsvSaturationSlider->get_gameObject();
+
+          auto hsvValueSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Value", 0.01f, colorSettings.hsvValue, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
               colorSettings.hsvValue = std::clamp(v, 0.0f, 2.0f);
               getModConfig().HsvValue.SetValue(colorSettings.hsvValue);
               changeColor();
             });
-          }
+          if (hsvValueSlider) hsvModeRows[2] = hsvValueSlider->get_gameObject();
+
           RefreshModeGroups();
 
           BSML::Lite::CreateSliderSetting(settingsParent, "Brightness", 0.01f,
