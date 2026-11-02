@@ -1,4 +1,5 @@
 #include "map_policy.hpp"
+#include "playlist_whitelist.hpp"
 
 #include "songcore/shared/SongCore.hpp"
 #include "metacore-bs/shared/game.hpp"
@@ -37,6 +38,7 @@ std::string playingDetails;
 bool active = false;
 bool overrideProtected = false;
 bool blockedThisPlay = false;
+bool playingWhitelisted = false;
 void (*onStatusChanged)() = nullptr;
 
 BeatmapIdentity Identity(GlobalNamespace::BeatmapKey const& key) {
@@ -71,8 +73,9 @@ bool IsProtectedState(Classification c) {
 bool MayOverride(Classification c) {
   return c == Classification::Required || c == Classification::ChromaSuggested;
 }
-bool Allowed(Classification c) {
-  return !IsProtectedState(c) || (overrideProtected && MayOverride(c));
+bool Allowed(Classification c, bool whitelisted) {
+  return whitelisted || !IsProtectedState(c) ||
+         (overrideProtected && MayOverride(c));
 }
 
 void Notify() { if (onStatusChanged) onStatusChanged(); }
@@ -126,19 +129,25 @@ void OnSelected(SongCore::API::LevelSelect::LevelWasSelectedEventArgs const& eve
   Notify();
 }
 
-void ApplyPlay(Classification c, std::string details, bool gameplayEnabled) {
+void ApplyPlay(Classification c, std::string details, bool gameplayEnabled,
+               bool whitelisted) {
   playing = c;
   playingDetails = std::move(details);
+  playingWhitelisted = whitelisted;
   active = true;
-  blockedThisPlay = gameplayEnabled && overrideProtected && IsRequired(c);
+  blockedThisPlay = gameplayEnabled && overrideProtected &&
+                    IsRequired(c) && !playingWhitelisted;
   if (blockedThisPlay) {
     // MetaCoreBS blocks vanilla ProcessScore and cooperating external
     // leaderboard uploaders. Automatically releases at GameplaySceneEnded.
     MetaCore::Game::DisableScoreSubmissionOnce(kModId);
   }
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
-      "MAP_POLICY play classification=%s details=%s gameplaySetting=%d allowed=%d scoreBlock=%d",
-      StateName(c), playingDetails.c_str(), gameplayEnabled, Allowed(c), blockedThisPlay);
+      "MAP_POLICY play classification=%s details=%s gameplaySetting=%d allowed=%d scoreBlock=%d whitelist=%d metaCoreBlock=%d metaCoreSeeThrough=%d",
+      StateName(c), playingDetails.c_str(), gameplayEnabled,
+      Allowed(c, playingWhitelisted), blockedThisPlay, playingWhitelisted,
+      MetaCore::Game::IsScoreSubmissionDisabled(),
+      MetaCore::Game::GetScoreSubmissionDisablers().contains(kModId));
   if (blockedThisPlay)
     __android_log_print(ANDROID_LOG_WARN, "Transparency",
                         "SCORE_BLOCK per-play MetaCore restriction enabled");
@@ -173,14 +182,16 @@ void BeginGameplay(GlobalNamespace::BeatmapKey const& key, bool isCustom,
   const bool matches = selected.valid && Same(identity, selected.key) &&
                        selected.custom == isCustom;
   if (!isCustom) {
-    ApplyPlay(Classification::Normal, "vanilla", gameplayEnabled);
+    ApplyPlay(Classification::Normal, "vanilla", gameplayEnabled, false);
   } else if (matches) {
-    ApplyPlay(selected.classification, selected.detected, gameplayEnabled);
+    ApplyPlay(selected.classification, selected.detected, gameplayEnabled,
+              PlaylistWhitelist::ContainsLevelId(identity.levelId));
   } else {
     __android_log_print(ANDROID_LOG_WARN, "Transparency",
         "MAP_POLICY selected key missing/mismatch: launched=%s selected=%s; fail closed",
         identity.levelId.c_str(), selected.valid ? selected.key.levelId.c_str() : "<none>");
-    ApplyPlay(Classification::Unknown, "unverified custom difficulty", gameplayEnabled);
+    ApplyPlay(Classification::Unknown, "unverified custom difficulty", gameplayEnabled,
+              PlaylistWhitelist::ContainsLevelId(identity.levelId));
   }
 }
 
@@ -188,9 +199,9 @@ void BeginAlternativeGameplay(bool gameplayEnabled) {
   // Without the launched key, never trust an earlier *custom* selection.
   if (active) return;
   if (selected.valid && !selected.custom)
-    ApplyPlay(Classification::Normal, "alternative vanilla", gameplayEnabled);
+    ApplyPlay(Classification::Normal, "alternative vanilla", gameplayEnabled, false);
   else
-    ApplyPlay(Classification::Unknown, "alternative gameplay key unavailable", gameplayEnabled);
+    ApplyPlay(Classification::Unknown, "alternative gameplay key unavailable", gameplayEnabled, false);
 }
 
 void EndGameplay() {
@@ -198,24 +209,32 @@ void EndGameplay() {
   playing = Classification::NoMap;
   playingDetails.clear();
   blockedThisPlay = false;
+  playingWhitelisted = false;
   // Do not release a MetaCore per-play ticket here: the score processing
   // event may occur after our manager's OnDestroy. MetaCore releases it
   // when the actual gameplay scene ends.
   Notify();
 }
 bool IsGameplayPolicyActive() { return active; }
-bool AllowsPassthrough() { return !active || Allowed(playing); }
+bool AllowsPassthrough() { return !active || Allowed(playing, playingWhitelisted); }
 
 std::string StatusLine(bool gameplayEnabled) {
   auto c = active ? playing : selected.classification;
   std::string detail = active ? playingDetails : selected.detected;
+  bool whitelisted = active ? playingWhitelisted
+                            : selected.valid && selected.custom &&
+                              PlaylistWhitelist::ContainsLevelId(selected.key.levelId);
   auto mode = !gameplayEnabled ? "OFF (setting)" :
-              Allowed(c) ? "ON (setting)" : "FORCED OFF";
-  auto scores = active && blockedThisPlay ? "BLOCKED this play" :
-                IsRequired(c) && overrideProtected && gameplayEnabled
-                    ? "BLOCK on play"
-                    : "allowed by SeeThrough";
+              Allowed(c, whitelisted) ? "ON (setting)" : "FORCED OFF";
+  std::string scores = active && blockedThisPlay ? "BLOCKED this play" :
+                       whitelisted ? "allowed by SeeThrough (playlist)" :
+                       c == Classification::Unknown ? "UNVERIFIED" :
+                       IsRequired(c) && overrideProtected && gameplayEnabled
+                           ? "BLOCK on play"
+                           : "allowed by SeeThrough";
   return std::string("Map: ") + (detail.empty() ? StateName(c) : detail) +
-         "\nPassthrough: " + mode + " | Scores: " + scores;
+         (whitelisted ? " [BeatSaver whitelist]" : "") +
+         "\nPassthrough: " + mode + " | Scores: " + scores +
+         "\n" + PlaylistWhitelist::Status();
 }
 } // namespace MapPolicy

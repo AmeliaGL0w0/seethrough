@@ -1,6 +1,7 @@
 #include "main.hpp"
 #include "freeze_guard.hpp"
 #include "map_policy.hpp"
+#include "playlist_whitelist.hpp"
 
 #include "bsml/shared/BSML.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
@@ -1308,6 +1309,9 @@ void EnsureMenuTicker() {
   }
   menuTickerObject = gameObject;
   AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
+  // A single asynchronous .bplist download, even if the menu gets reopened.
+  // On completion the status UI refreshes for the currently selected beatmap.
+  PlaylistWhitelist::StartOnce(UpdateMapPolicyStatus);
 }
 
 void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
