@@ -139,6 +139,9 @@ int pendingAlternativeMenuAbsentSamples = 0;
 // StandardLevelGameplayManager exit hooks. Only recover after we have actually
 // observed the menu disappear during this gameplay session.
 bool gameplaySawMenuDisappear = false;
+// One full cleanup per loaded nonstandard gameplay environment. Restarting
+// Campaign resets the budget in EnvironmentSceneSetup_InstallBindings.
+constexpr int kMaxAlternativeGameplayCleanupPasses = 1;
 int alternativeGameplayCleanupPasses = 0;
 int alternativeGameplayCleanupAttempts = 0;
 
@@ -1448,10 +1451,12 @@ void SeeThroughRuntime::MenuTicker::Update() {
     if (!hasStandardManager && gameplayPassthroughEnabled) {
       // Calling ApplyEffectIfNeeded here every 30 frames repeatedly scans all
       // Transforms and ring components, causing severe Campaign stutters.
-      // Keep XR submission independent; only run a few delayed cleanup passes.
+      // Keep XR submission independent; run one delayed full cleanup per
+      // environment load/restart. Later ticks only submit the OVR layer and
+      // periodically check TrackLaneRing components.
       if (!passthroughLayer) EnsurePassthroughLayer();
       if ((gameplayFallbackTick % 90) == 30 &&
-          alternativeGameplayCleanupPasses < 3 &&
+          alternativeGameplayCleanupPasses < kMaxAlternativeGameplayCleanupPasses &&
           alternativeGameplayCleanupAttempts < 12) {
         ++alternativeGameplayCleanupAttempts;
         if (passthroughLayer) {
