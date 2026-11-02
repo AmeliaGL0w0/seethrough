@@ -87,6 +87,11 @@ bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not in
 ::UnityW<::TMPro::TextMeshProUGUI> mapPolicyStatusText;
 bool inLevel = false;
 bool inMainMenu = false;
+// Alpha.4: song-finished is NOT scene teardown. Keep the passthrough
+// underlay and cleaned environment intact until OnDestroy/menu recovery.
+bool songFinishPending = false;
+std::chrono::steady_clock::time_point songFinishStartedAt{};
+int songFinishOverlayTicks = 0;
 // Based exclusively on the *launched* BeatmapKey, never on the selected song
 // or the environment name. Only 90/360 degree modes have their BeatLine
 // visuals suppressed; the BeatLineManager (including HUD rotation) stays live.
@@ -1440,6 +1445,8 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  songFinishPending = false;
+  songFinishOverlayTicks = 0;
   ClearGridCubeRendererReferences("EnterLevel");
   beatLineSuppressedUpdates = 0;
   beatLineSuppressionLogBudget = 4;
@@ -1510,11 +1517,24 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "EXIT_TRACE requested source=%s session=%d inLevel=%d",
                       source, gameplaySessionId, inLevel);
-  // SongDidFinish and OnDestroy can both fire in one session; never repeat
-  // OVR disable or GameObject restoration in the second callback.
+  // Deactivate only on actual teardown (OnDestroy or verified menu recovery).
+  // HandleSongDidFinish no longer calls ExitLevel, so passthrough remains
+  // available during the score/results transition.
   if (!inLevel) {
     AndroidInfo("EXIT_TRACE skipped duplicate exit");
     return;
+  }
+  if (songFinishPending) {
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - songFinishStartedAt).count();
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LEVEL_FINISH teardown source=%s session=%d elapsedMs=%lld overlayTicks=%d sceneAlreadyUnloaded=%d",
+                        source, gameplaySessionId, static_cast<long long>(elapsedMs),
+                        songFinishOverlayTicks, gameplaySceneAlreadyUnloaded);
+  } else {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LEVEL_FINISH exit_without_finish source=%s session=%d sceneAlreadyUnloaded=%d",
+                        source, gameplaySessionId, gameplaySceneAlreadyUnloaded);
   }
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "EXIT_TRACE cleanup begin source=%s session=%d sceneObjects=%zu menuObjects=%zu cameras=%zu hud=%zu",
@@ -1525,6 +1545,8 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   exitTraceActive = false;
   inLevel = false;
   inMainMenu = false;
+  songFinishPending = false;
+  songFinishOverlayTicks = 0;
   gridEnvironmentActive = false;
   gridEnvironmentName.clear();
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
@@ -1715,6 +1737,17 @@ void SeeThroughRuntime::MenuTicker::Update() {
         // MainMenuViewController did not activate (e.g. Campaign menus).
         if (RecoverStaleGameplayMenu("MenuHierarchyReturned")) return;
       }
+    }
+    // The standard gameplay manager can stop Update() once the song finishes,
+    // before OnDestroy. Maintain the compositor layer during this short
+    // transition without redoing expensive environment cleanup.
+    if (songFinishPending && EffectShouldRun() && passthroughLayer) {
+      SubmitOverlayLayerDirectly("LevelFinishTicker");
+      ++songFinishOverlayTicks;
+      if (songFinishOverlayTicks == 1 || songFinishOverlayTicks == 120)
+        __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                            "LEVEL_FINISH overlay heartbeat session=%d ticks=%d",
+                            gameplaySessionId, songFinishOverlayTicks);
     }
     // Alternative gameplay managers may lack StandardLevelGameplayManager
     // updates. Maintain the underlay in a bounded fallback, not every frame.
@@ -2004,22 +2037,44 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
     if ((ringScanTick % 30) == 0) HideGameplayTrackLaneRings();
   }
 
-  SubmitOverlayLayerDirectly("StandardLevelGameplayManager_Update");
+  SubmitOverlayLayerDirectly(songFinishPending ? "LevelFinishStandardUpdate" :
+                                               "StandardLevelGameplayManager_Update");
 }
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_HandleSongDidFinish, &::GlobalNamespace::StandardLevelGameplayManager::HandleSongDidFinish, void,
                 ::GlobalNamespace::StandardLevelGameplayManager* self) {
-  AndroidInfo("EXIT_TRACE HandleSongDidFinish BEFORE cleanup");
-  ExitLevel("HandleSongDidFinish");
-  AndroidInfo("EXIT_TRACE HandleSongDidFinish BEFORE original");
+  // A completed song may leave gameplay rendered while the finish animation
+  // and results transition run. Do NOT restore scenery, disable OVR, or end
+  // MapPolicy before the game's original finish handler (which may submit scores).
+  if (inLevel && !songFinishPending) {
+    songFinishPending = true;
+    songFinishStartedAt = std::chrono::steady_clock::now();
+    songFinishOverlayTicks = 0;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LEVEL_FINISH signaled session=%d passthrough=%d; defer cleanup until OnDestroy",
+                        gameplaySessionId, EffectShouldRun());
+  } else {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LEVEL_FINISH duplicate_or_outside_level session=%d inLevel=%d pending=%d",
+                        gameplaySessionId, inLevel, songFinishPending);
+  }
   StandardLevelGameplayManager_HandleSongDidFinish(self);
-  AndroidInfo("EXIT_TRACE HandleSongDidFinish AFTER original");
+  // Preserve the underlay through the finish callback; the ticker continues
+  // submission if StandardLevelGameplayManager.Update stops.
+  if (inLevel && EffectShouldRun())
+    SubmitOverlayLayerDirectly("LevelFinishCallback");
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LEVEL_FINISH callback returned session=%d inLevel=%d pending=%d",
+                      gameplaySessionId, inLevel, songFinishPending);
 }
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy, &::GlobalNamespace::StandardLevelGameplayManager::OnDestroy, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   AndroidInfo("EXIT_TRACE OnDestroy BEFORE cleanup");
-  // SongDidFinish may run long before the scene transition. Arm when the
-  // gameplay manager is actually being destroyed.
+  // OnDestroy is the first normal teardown opportunity, not song finish.
+  // Preserve the existing freeze guard and restoration sequence.
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LEVEL_FINISH OnDestroy session=%d hadFinish=%d",
+                      gameplaySessionId, songFinishPending);
   FreezeGuard::Arm(gameplaySessionId);
   ExitLevel("OnDestroy");
   AndroidInfo("EXIT_TRACE OnDestroy BEFORE original");
