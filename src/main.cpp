@@ -1,4 +1,5 @@
 #include "main.hpp"
+#include "freeze_guard.hpp"
 
 #include "bsml/shared/BSML.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
@@ -34,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -124,8 +126,43 @@ struct HudTransformState {
 std::vector<HudTransformState> modifiedHudTransforms;
 int environmentCleanupDelayFrames = 0;
 int ringScanTick = 0;
+// A one-second discovery window begins with the FIRST actual ring scan, not
+// GameplayCoreInstaller. Campaign can take >1 second to construct its scene,
+// leaving the old window expired before the first cleanup pass ran.
+std::chrono::steady_clock::time_point ringScanWindowStart{};
+bool ringScanWindowStarted = false;
+
+void ResetRingScanWindow() {
+  // Re-arm the first scan after a new scene is created (including restart).
+  // No time passes against the ring budget until scene cleanup actually runs.
+  ringScanWindowStarted = false;
+  ringScanTick = 0;
+}
+bool RingScanWindowOpen() {
+  return !ringScanWindowStarted ||
+         std::chrono::steady_clock::now() - ringScanWindowStart <
+             std::chrono::seconds(1);
+}
 int ringScanLogBudget = 12;
 int ringScanPathLogBudget = 10;
+int gameplaySessionId = 0;
+int gameplayFallbackTick = 0;
+int gameplayFallbackLogBudget = 24;
+bool exitTraceActive = false;
+// Nonstandard gameplay installers (Tutorial) can finish EnvironmentSceneSetup
+// while the menu hierarchy is still alive. Defer entering gameplay until it
+// has disappeared for several frames and a standard installer hasn't arrived.
+bool pendingAlternativeGameplay = false;
+int pendingAlternativeMenuAbsentSamples = 0;
+// Campaign uses another gameplay manager and can return without hitting the
+// StandardLevelGameplayManager exit hooks. Only recover after we have actually
+// observed the menu disappear during this gameplay session.
+bool gameplaySawMenuDisappear = false;
+// One full cleanup per loaded nonstandard gameplay environment. Restarting
+// Campaign resets the budget in EnvironmentSceneSetup_InstallBindings.
+constexpr int kMaxAlternativeGameplayCleanupPasses = 1;
+int alternativeGameplayCleanupPasses = 0;
+int alternativeGameplayCleanupAttempts = 0;
 
 
 bool EffectShouldRun() {
@@ -512,6 +549,33 @@ bool ContainsHudAncestor(::UnityEngine::Transform* candidate, ::UnityEngine::Tra
   return false;
 }
 
+// Campaign HUDs aren't always direct children of Environment. Preserve any
+// direct environment branch containing HUD/UI descendants, not just children
+// whose OWN name contains "HUD". Otherwise hiding a container also hides
+// its HUD, even though the child HUD GameObject was never deactivated.
+bool IsGameplayUIName(std::string_view name) {
+  const std::string lower = ToLower(std::string(name));
+  return lower.find("hud") != std::string::npos ||
+         lower.find("canvas") != std::string::npos ||
+         lower.find("score") != std::string::npos ||
+         lower.find("multiplier") != std::string::npos ||
+         lower.find("songprogress") != std::string::npos ||
+         lower.find("energypanel") != std::string::npos ||
+         lower.find("combopanel") != std::string::npos ||
+         lower == "ui" || lower == "uiroot";
+}
+
+template <class Transforms>
+bool ContainsGameplayUI(::UnityEngine::Transform* branch, Transforms const& transforms) {
+  if (!branch) return false;
+  if (IsGameplayUIName(ObjectName(branch))) return true;
+  for (auto item : transforms) {
+    if (!item || !IsGameplayUIName(ObjectName(item))) continue;
+    if (ContainsHudAncestor(item, branch)) return true;
+  }
+  return false;
+}
+
 bool AlreadyModifiedHudTransform(::UnityEngine::Transform* transform) {
   for (auto& state : modifiedHudTransforms) {
     if (state.transform && static_cast<::UnityEngine::Transform*>(state.transform) == transform) return true;
@@ -539,7 +603,13 @@ void RestoreHudLayout() {
 // rings at GameCore, but Quest may reparent or spawn them after level startup.
 // Never disable TrackLaneRingsManager or any arbitrary GameCore renderers.
 void HideGameplayTrackLaneRings() {
-  if (!inLevel || !gameplayPassthroughEnabled) return;
+  if (!inLevel || !gameplayPassthroughEnabled || !RingScanWindowOpen()) return;
+  if (!ringScanWindowStarted) {
+    ringScanWindowStart = std::chrono::steady_clock::now();
+    ringScanWindowStarted = true;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TRACK_RING_WINDOW first scan started session=%d", gameplaySessionId);
+  }
   auto rings = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TrackLaneRing*>(true);
   int detected = 0;
   int active = 0;
@@ -589,8 +659,17 @@ void ApplyEnvironmentAndHudLayout() {
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
   for (auto candidate : transforms) {
     if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
+    // Find the nearest Environment ancestor. Campaign can nest its HUD inside
+    // another container instead of placing it directly under Environment.
+    // Only process the outermost HUD root to avoid moving its nested HUD twice.
     auto environment = candidate->get_parent();
-    if (!environment || ObjectName(environment) != "Environment") continue;
+    bool nestedWithinAnotherHud = false;
+    for (int depth = 0; environment && depth < 20 &&
+                         ObjectName(environment) != "Environment"; ++depth) {
+      if (IsHudRootName(ObjectName(environment))) nestedWithinAnotherHud = true;
+      environment = environment->get_parent();
+    }
+    if (!environment || nestedWithinAnotherHud) continue;
     hudRoots++;
 
     // Glass Desert is a 360-degree environment with a unique FlyingGameHUD.
@@ -622,12 +701,77 @@ void ApplyEnvironmentAndHudLayout() {
       static constexpr std::array<std::string_view, 6> keep = {
           "SceneSetup", "DecoratorContext", "LightWithIdManager",
           "FakeMirrorSettings", "FakeMirrorObjectsInstaller", "ShaderWarmup"};
-      if (std::find(keep.begin(), keep.end(), name) != keep.end() || IsHudRootName(name)) continue;
+      if (std::find(keep.begin(), keep.end(), name) != keep.end() ||
+          ContainsGameplayUI(child, transforms)) {
+        // Preserve nested Campaign HUD/score panels and their parent branches.
+        continue;
+      }
       auto gameObject = child->get_gameObject();
       if (!gameObject || !gameObject->get_activeSelf()) continue;
       gameObject->SetActive(false);
       hiddenSceneObjects.push_back(gameObject);
       objectsHidden++;
+    }
+  }
+  // TutorialEnvironment is the exceptional vanilla environment with no
+  // GameHUD root under Environment. The uploaded Unity hierarchy identifies
+  // its distinctive direct children BackColumns and Floor. Preserve the Floor
+  // subtree intact (TrackMirror and Construction) and the usual scene/lighting
+  // infrastructure, while hiding the other decorative top-level children.
+  for (auto tutorialRoot : transforms) {
+    if (!tutorialRoot || ObjectName(tutorialRoot) != "Environment") continue;
+    bool hasBackColumns = false, hasFloor = false, hasSceneSetup = false;
+    bool hasBuildings = false, hasPlayersPlace = false;
+    ::UnityEngine::Transform* floorTransform = nullptr;
+    for (auto child : transforms) {
+      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
+      auto name = ObjectName(child);
+      if (name == "BackColumns") hasBackColumns = true;
+      else if (name == "Floor") { hasFloor = true; floorTransform = child; }
+      else if (name == "SceneSetup") hasSceneSetup = true;
+      else if (name == "Buildings") hasBuildings = true;
+      else if (name == "PlayersPlace") hasPlayersPlace = true;
+    }
+    // Tighten identification so a Campaign environment sharing a few object
+    // names doesn't accidentally use Tutorial's broad decoration allowlist.
+    if (!hasBackColumns || !hasFloor || !hasSceneSetup ||
+        !hasBuildings || !hasPlayersPlace) continue;
+    int tutorialHidden = 0;
+    static constexpr std::array<std::string_view, 8> tutorialKeep = {
+        "SceneSetup", "DecoratorContext", "Floor", "LightWithIdManager",
+        "FakeMirrorSettings", "BakedReflectionProbeInstaller",
+        "FakeMirrorObjectsInstaller", "SmallTrackLaneRings"};
+    for (auto child : transforms) {
+      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
+      const auto name = ObjectName(child);
+      if (std::find(tutorialKeep.begin(), tutorialKeep.end(), name) != tutorialKeep.end() ||
+          ContainsGameplayUI(child, transforms))
+        continue; // Never disable tutorial/campaign HUD-containing branches.
+      auto go = child->get_gameObject();
+      if (!go || !go->get_activeSelf()) continue;
+      hiddenSceneObjects.push_back(go);
+      go->SetActive(false);
+      ++tutorialHidden;
+    }
+    // Keep the mirror (including TrackMirrorSetDepth), but no longer keep
+    // the separate visual Construction object within Floor.
+    if (floorTransform) {
+      for (auto floorChild : transforms) {
+        if (!floorChild ||
+            static_cast<::UnityEngine::Transform*>(floorChild->get_parent()) != floorTransform ||
+            ObjectName(floorChild) != "Construction") continue;
+        auto go = floorChild->get_gameObject();
+        if (go && go->get_activeSelf()) {
+          hiddenSceneObjects.push_back(go);
+          go->SetActive(false);
+          ++tutorialHidden;
+        }
+      }
+    }
+    if (tutorialHidden) {
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "TUTORIAL_CLEANUP hidden=%d floor=mirror-only",
+                          tutorialHidden);
     }
   }
   // Component-based discovery also covers instantiated rings that are no longer
@@ -689,6 +833,10 @@ std::string MenuObjectPath(::UnityEngine::Transform* item) {
     path = path.empty() ? name : name + "/" + path;
   }
   return path;
+}
+
+bool IsMenuEnvironmentCorePath(std::string_view path) {
+  return path == "Wrapper/MenuEnvironmentCore";
 }
 
 bool IsTestedMenuCleanupPath(std::string_view path) {
@@ -814,19 +962,26 @@ void ApplyMenuDecorationsCleanup() {
   }
 }
 
-// Restore all originally active menu decorations, including MenuEnvironmentCore,
-// before gameplay. No debug override: this is the permanently enabled behavior.
-void RestoreHiddenMenuObjects() {
+// Before gameplay, leave MenuEnvironmentCore hidden to prevent menu fog and
+// other menu visuals from leaking into vanilla level scenery. All other menu
+// decorations restore immediately. The core is restored on exit or menu return.
+void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
+  std::vector<::UnityW<::UnityEngine::GameObject>> deferred;
   int restored = 0;
   for (auto it = hiddenMenuObjects.rbegin(); it != hiddenMenuObjects.rend(); ++it) {
     if (!*it) continue; // Scene objects can be destroyed during transitions.
+    if (deferMenuCore && IsMenuEnvironmentCorePath(MenuObjectPath((*it)->get_transform()))) {
+      deferred.push_back(*it);
+      continue;
+    }
     (*it)->SetActive(true);
     ++restored;
   }
-  hiddenMenuObjects.clear();
-  if (restored) {
+  hiddenMenuObjects.swap(deferred);
+  if (restored || !hiddenMenuObjects.empty()) {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MENU_CLEANUP restore restored=%d", restored);
+                        "MENU_CLEANUP restore restored=%d deferred=%zu",
+                        restored, hiddenMenuObjects.size());
   }
 }
 
@@ -1042,28 +1197,66 @@ void ApplyEffectIfNeeded() {
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
 }
 
-void DisableEffect() {
+void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel = false) {
+  // When Campaign returns without StandardLevelGameplayManager exit hooks,
+  // by the time the menu is detected the gameplay scene has already unloaded.
+  // UnityW wrapper pointer checks are not sufficient to safely call SetActive
+  // on objects destroyed by that unload. Discard these stale scene references.
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE begin overlay disable");
   SetPassthroughVisible(false);
-  RestoreCameraClears();
-  RestoreHiddenSceneObjects();
-  // Always restore MenuEnvironmentCore and other menu decorations before
-  // entering gameplay, as in the previously tested debug-toggle ON mode.
-  RestoreHiddenMenuObjects();
-  RestoreHudLayout();
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed overlay disable; begin camera restore");
+  if (gameplaySceneAlreadyUnloaded) {
+    __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                        "EXIT_TRACE scene already unloaded: discarding %zu gameplay objects, %zu HUD transforms and %zu camera states",
+                        hiddenSceneObjects.size(), modifiedHudTransforms.size(), changedCameras.size());
+    hiddenSceneObjects.clear();
+    modifiedHudTransforms.clear();
+    changedCameras.clear();
+  } else {
+    RestoreCameraClears();
+    if (exitTraceActive) AndroidInfo("EXIT_TRACE completed camera restore; begin scene restore");
+    RestoreHiddenSceneObjects();
+    if (exitTraceActive) AndroidInfo("EXIT_TRACE completed scene restore");
+    RestoreHudLayout();
+  }
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE begin menu restore");
+  RestoreHiddenMenuObjects(enteringLevel);
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed menu restore; cleanup complete");
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
   ringScanTick = 0;
 }
 
-void EnterLevel() {
-  // Restore menu decorations and disable menu passthrough before capturing
-  // gameplay cameras; MenuEnvironmentCore is always restored here.
-  DisableEffect();
+void EnsureMenuTicker();
+
+void EnterLevel(char const* source) {
+  FreezeGuard::Cancel("EnterLevel");
+  if (inLevel) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LIFECYCLE EnterLevel duplicate source=%s session=%d",
+                        source, gameplaySessionId);
+    return;
+  }
+  ++gameplaySessionId;
+  gameplayFallbackTick = 0;
+  gameplayFallbackLogBudget = 24;
+  pendingAlternativeGameplay = false;
+  pendingAlternativeMenuAbsentSamples = 0;
+  gameplaySawMenuDisappear = false;
+  alternativeGameplayCleanupPasses = 0;
+  alternativeGameplayCleanupAttempts = 0;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE EnterLevel begin source=%s session=%d menu=%d sceneTracked=%zu cameras=%zu",
+                      source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
+  // Restore menu decorations before gameplay, but keep MenuEnvironmentCore
+  // disabled until gameplay exits to prevent menu fog leaking into levels.
+  DisableEffect(false, true);
   inMainMenu = false;
   inLevel = true;
+  EnsureMenuTicker();
   environmentCleanupDelayFrames = 3;
   sceneRefreshPasses = 12;
-  ringScanTick = 0;
+  ResetRingScanWindow();
   ringScanLogBudget = 12;
   ringScanPathLogBudget = 10;
   passthroughLayerStateLogsRemaining = 8;
@@ -1073,6 +1266,8 @@ void EnterLevel() {
   directOverlaySubmitFrameIndex = 0;
   directOverlaySubmitLogsRemaining = 60;
   ApplyEffectIfNeeded();
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE EnterLevel complete source=%s session=%d", source, gameplaySessionId);
 }
 
 bool IsActualMenuSceneLoaded() {
@@ -1097,14 +1292,36 @@ void EnsureMenuTicker() {
   AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
 }
 
-void ExitLevel() {
-  DisableEffect();
+void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "EXIT_TRACE requested source=%s session=%d inLevel=%d",
+                      source, gameplaySessionId, inLevel);
+  // SongDidFinish and OnDestroy can both fire in one session; never repeat
+  // OVR disable or GameObject restoration in the second callback.
+  if (!inLevel) {
+    AndroidInfo("EXIT_TRACE skipped duplicate exit");
+    return;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "EXIT_TRACE cleanup begin source=%s session=%d sceneObjects=%zu menuObjects=%zu cameras=%zu hud=%zu",
+                      source, gameplaySessionId, hiddenSceneObjects.size(), hiddenMenuObjects.size(),
+                      changedCameras.size(), modifiedHudTransforms.size());
+  exitTraceActive = true;
+  DisableEffect(gameplaySceneAlreadyUnloaded);
+  exitTraceActive = false;
   inLevel = false;
-  // Wait for actual MainMenuViewController activation before touching menu UI.
   inMainMenu = false;
+  pendingAlternativeGameplay = false;
+  pendingAlternativeMenuAbsentSamples = 0;
+  gameplaySawMenuDisappear = false;
+  alternativeGameplayCleanupPasses = 0;
+  alternativeGameplayCleanupAttempts = 0;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "EXIT_TRACE cleanup complete source=%s session=%d", source, gameplaySessionId);
 }
 
 void EnterMenu() {
+  FreezeGuard::Cancel("EnterMenu");
   if (inLevel) return;
   EnsureMenuTicker();
   const bool enteringMenuScene = !inMainMenu;
@@ -1120,6 +1337,22 @@ void EnterMenu() {
                         "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
   }
   if (menuPassthroughEnabled) ApplyEffectIfNeeded();
+}
+
+// Recovery shared by menu ticker and settings callbacks. Campaign (or other
+// nonstandard modes) can return to the menu without StandardLevelGameplayManager
+// calling OnDestroy/HandleSongDidFinish, leaving inLevel=true incorrectly.
+bool RecoverStaleGameplayMenu(char const* source) {
+  if (!inLevel || !IsActualMenuSceneLoaded()) return false;
+  auto standardManager =
+      ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::StandardLevelGameplayManager*>(true);
+  if (standardManager) return false; // Normal Solo exit hooks own this path.
+  __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                      "LIFECYCLE recovering stale gameplay state source=%s session=%d menuSeenAbsent=%d",
+                      source, gameplaySessionId, gameplaySawMenuDisappear);
+  ExitLevel(source, true); // Scene was already unloaded at menu recovery.
+  EnterMenu();
+  return true;
 }
 
 void RefreshSettingEffect() {
@@ -1157,6 +1390,7 @@ void RegisterGameplaySetupToggle() {
           };
 
           auto gameplayToggle = BSML::Lite::CreateToggle(settingsParent, "Gameplay Passthrough", gameplayPassthroughEnabled, [](bool value) {
+            RecoverStaleGameplayMenu("GameplayToggleRecovery");
             gameplayPassthroughEnabled = value;
             WriteGameplayEnabledConfig(value);
             if (inLevel) RefreshSettingEffect();
@@ -1164,6 +1398,7 @@ void RegisterGameplaySetupToggle() {
           if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("TransparencyGameplayToggle");
 
           auto menuToggle = BSML::Lite::CreateToggle(settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
+            RecoverStaleGameplayMenu("MenuToggleRecovery");
             menuPassthroughEnabled = value;
             WriteMenuEnabledConfig(value);
             __android_log_print(ANDROID_LOG_INFO, "Transparency",
@@ -1228,17 +1463,83 @@ void RegisterGameplaySetupToggle() {
 } // namespace
 
 void SeeThroughRuntime::MenuTicker::Update() {
-  if (inLevel || !menuPassthroughEnabled) return;
+  FreezeGuard::Pulse();
+  if (inLevel) {
+    // Inspect scene presence independently of enabled options. An alternative
+    // gameplay manager may not invoke StandardLevelGameplayManager::OnDestroy.
+    ++gameplayFallbackTick;
+    if ((gameplayFallbackTick % 12) == 0) {
+      const bool menuLoaded = IsActualMenuSceneLoaded();
+      if (!menuLoaded) gameplaySawMenuDisappear = true;
+      if (menuLoaded && gameplaySawMenuDisappear) {
+        // The menu hierarchy reappeared after gameplay. Recover even if its
+        // MainMenuViewController did not activate (e.g. Campaign menus).
+        if (RecoverStaleGameplayMenu("MenuHierarchyReturned")) return;
+      }
+    }
+    // Alternative gameplay managers may lack StandardLevelGameplayManager
+    // updates. Maintain the underlay in a bounded fallback, not every frame.
+    if (gameplayFallbackTick % 30 != 0) return;
+    const bool hasStandardManager = static_cast<bool>(
+        ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::StandardLevelGameplayManager*>(true));
+    if (gameplayFallbackLogBudget > 0) {
+      --gameplayFallbackLogBudget;
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "LIFECYCLE gameplay ticker session=%d standardManager=%d menuScene=%d overlay=%d refresh=%d",
+                          gameplaySessionId, hasStandardManager, IsActualMenuSceneLoaded(),
+                          passthroughLayer ? 1 : 0, sceneRefreshPasses);
+    }
+    if (!hasStandardManager && gameplayPassthroughEnabled) {
+      // Calling ApplyEffectIfNeeded here every 30 frames repeatedly scans all
+      // Transforms and ring components, causing severe Campaign stutters.
+      // Keep XR submission independent; run one delayed full cleanup per
+      // environment load/restart. Later ticks only submit the OVR layer and
+      // periodically check TrackLaneRing components.
+      if (!passthroughLayer) EnsurePassthroughLayer();
+      if ((gameplayFallbackTick % 90) == 30 &&
+          alternativeGameplayCleanupPasses < kMaxAlternativeGameplayCleanupPasses &&
+          alternativeGameplayCleanupAttempts < 12) {
+        ++alternativeGameplayCleanupAttempts;
+        if (passthroughLayer) {
+          if (environmentCleanupDelayFrames > 0) environmentCleanupDelayFrames = 0;
+          ApplyEffectIfNeeded();
+          ++alternativeGameplayCleanupPasses;
+          __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                              "LIFECYCLE alternate cleanup pass=%d tick=%d",
+                              alternativeGameplayCleanupPasses, gameplayFallbackTick);
+        }
+      }
+      // Check for dynamically spawned TrackLaneRing objects less frequently
+      // than the original Campaign fallback; no full environment traversal.
+      if (RingScanWindowOpen() && gameplayFallbackTick % 120 == 0)
+        HideGameplayTrackLaneRings();
+      SubmitOverlayLayerDirectly("GameplayTickerFallback");
+    }
+    return;
+  }
 
-  // Look for the Unity scene every few frames, not just the "Solo / Party"
-  // MainMenuViewController activation. This covers all menu sub-screens.
+  // Track the menu scene even if menu passthrough was turned off: it is also
+  // needed to identify nonstandard gameplay starts and restore state.
   if (++menuTickerFrames % 12 == 0) {
     const bool menuLoaded = IsActualMenuSceneLoaded();
     if (menuLoaded != menuSceneLoadedLastReported) {
       menuSceneLoadedLastReported = menuLoaded;
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "MENU_TICKER sceneLoaded=%d inMainMenu=%d", menuLoaded, inMainMenu);
+                          "MENU_TICKER sceneLoaded=%d inMainMenu=%d pendingAlternative=%d",
+                          menuLoaded, inMainMenu, pendingAlternativeGameplay);
     }
+
+    if (pendingAlternativeGameplay && !menuLoaded) {
+      if (++pendingAlternativeMenuAbsentSamples >= 2) {
+        __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                            "LIFECYCLE alternate gameplay menu departed; start fallback");
+        EnterLevel("MenuDepartureAfterEnvironmentSetup");
+        return;
+      }
+    } else if (menuLoaded) {
+      pendingAlternativeMenuAbsentSamples = 0;
+    }
+
     if (menuLoaded && !inMainMenu) EnterMenu();
     else if (!menuLoaded && inMainMenu) {
       DisableEffect();
@@ -1246,14 +1547,11 @@ void SeeThroughRuntime::MenuTicker::Update() {
     }
   }
 
-  if (!EffectShouldRun() || !passthroughLayer) return;
+  if (!menuPassthroughEnabled || !EffectShouldRun() || !passthroughLayer) return;
   auto overlay = GetPassthroughOverlay();
   if (overlay && overlay->get_layerId() != 0) {
-    // Gameplay already submits each frame. Do the same in all menu views.
     SubmitOverlayLayerDirectly("MenuTicker");
   } else if (++menuOverlayRetryFrames % 12 == 0) {
-    // Layer allocation may be delayed by the XR runtime for a few seconds.
-    // Bounded retry windows avoid giving up before Meta assigns a layerId.
     if (directOverlayCreateAttemptsRemaining <= 0) {
       if (menuOverlayRetryCycles >= 3) return;
       ++menuOverlayRetryCycles;
@@ -1304,17 +1602,57 @@ MAKE_HOOK_MATCH(OVROverlay_SubmitLayer, &::GlobalNamespace::OVROverlay::SubmitLa
 MAKE_HOOK_MATCH(MainMenuViewController_DidActivate, &::GlobalNamespace::MainMenuViewController::DidActivate, void,
                 ::GlobalNamespace::MainMenuViewController* self, bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
   MainMenuViewController_DidActivate(self, firstActivation, addedToHierarchy, screenSystemEnabling);
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE MainMenu DidActivate inLevel=%d session=%d", inLevel, gameplaySessionId);
+  if (inLevel) ExitLevel("MainMenuActivationFallback", true);
   EnterMenu();
 }
 
 MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::GameplayCoreInstaller::InstallBindings, void, ::GlobalNamespace::GameplayCoreInstaller* self) {
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE GameplayCoreInstaller begin inLevel=%d", inLevel);
   GameplayCoreInstaller_InstallBindings(self);
-  EnterLevel();
+  AndroidInfo("LIFECYCLE GameplayCoreInstaller original complete");
+  EnterLevel("GameplayCoreInstaller");
 }
 
 MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::EnvironmentSceneSetup::InstallBindings, void, ::GlobalNamespace::EnvironmentSceneSetup* self) {
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE EnvironmentSceneSetup begin inLevel=%d inMenu=%d",
+                      inLevel, inMainMenu);
   EnvironmentSceneSetup_InstallBindings(self);
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
+                      inLevel);
+  // Environment setup can finish before the old menu is unloaded. If the
+  // normal GameplayCoreInstaller fires it wins and clears the pending flag;
+  // otherwise the persistent ticker starts the alternative mode only after
+  // the menu hierarchy genuinely disappears.
+  if (!inLevel) {
+    if (!IsActualMenuSceneLoaded()) {
+      EnterLevel("EnvironmentSceneSetupFallback");
+    } else {
+      pendingAlternativeGameplay = true;
+      pendingAlternativeMenuAbsentSamples = 0;
+      AndroidInfo("LIFECYCLE alternate gameplay pending menu departure");
+    }
+  }
   if (inLevel) {
+    // Campaign Restart recreates EnvironmentSceneSetup while inLevel remains
+    // true. A previous 3-pass fallback budget may be exhausted, leaving the
+    // newly instantiated scenery visible. New environment objects invalidate
+    // references from the old environment; never dereference them here.
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LIFECYCLE environment setup in session=%d: refresh cleanup; oldSceneObjects=%zu oldHud=%zu oldCameras=%zu",
+                        gameplaySessionId, hiddenSceneObjects.size(),
+                        modifiedHudTransforms.size(), changedCameras.size());
+    hiddenSceneObjects.clear();
+    modifiedHudTransforms.clear();
+    changedCameras.clear();
+    alternativeGameplayCleanupPasses = 0;
+    alternativeGameplayCleanupAttempts = 0;
+    gameplayFallbackTick = 0;
+    ResetRingScanWindow();
     environmentCleanupDelayFrames = 3;
     sceneRefreshPasses = 12;
     ApplyEffectIfNeeded();
@@ -1336,13 +1674,11 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
     }
   }
 
-  // Environment ring prefabs can be instantiated or reactivated well after
-  // the initial scene setup window. Catch them throughout gameplay, at a
-  // bounded interval rather than scanning all objects every frame.
-  if (inLevel && gameplayPassthroughEnabled) {
+  // Scan recently spawned rings only during the first second of each
+  // environment load, then stop polling entirely. Restart reopens the window.
+  if (inLevel && gameplayPassthroughEnabled && RingScanWindowOpen()) {
     ++ringScanTick;
-    const int scanInterval = ringScanTick <= 900 ? 30 : 120;
-    if ((ringScanTick % scanInterval) == 0) HideGameplayTrackLaneRings();
+    if ((ringScanTick % 30) == 0) HideGameplayTrackLaneRings();
   }
 
   SubmitOverlayLayerDirectly("StandardLevelGameplayManager_Update");
@@ -1350,13 +1686,22 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_HandleSongDidFinish, &::GlobalNamespace::StandardLevelGameplayManager::HandleSongDidFinish, void,
                 ::GlobalNamespace::StandardLevelGameplayManager* self) {
-  ExitLevel();
+  AndroidInfo("EXIT_TRACE HandleSongDidFinish BEFORE cleanup");
+  ExitLevel("HandleSongDidFinish");
+  AndroidInfo("EXIT_TRACE HandleSongDidFinish BEFORE original");
   StandardLevelGameplayManager_HandleSongDidFinish(self);
+  AndroidInfo("EXIT_TRACE HandleSongDidFinish AFTER original");
 }
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy, &::GlobalNamespace::StandardLevelGameplayManager::OnDestroy, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
-  ExitLevel();
+  AndroidInfo("EXIT_TRACE OnDestroy BEFORE cleanup");
+  // SongDidFinish may run long before the scene transition. Arm when the
+  // gameplay manager is actually being destroyed.
+  FreezeGuard::Arm(gameplaySessionId);
+  ExitLevel("OnDestroy");
+  AndroidInfo("EXIT_TRACE OnDestroy BEFORE original");
   StandardLevelGameplayManager_OnDestroy(self);
+  AndroidInfo("EXIT_TRACE OnDestroy AFTER original");
 }
 
 // Loads the config from disk using our modInfo, then returns it for use
@@ -1384,6 +1729,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 // Called later on in the game loading - a good time to install function hooks
 MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("late_load entered");
+  FreezeGuard::SetEnabled(true); // Freeze recovery is always enabled. No user toggle.
   i2c::functions::initialize();
   custom_types::Register::AutoRegister();
 
