@@ -1,4 +1,5 @@
 #include "main.hpp"
+#include "freeze_guard.hpp"
 
 #include "bsml/shared/BSML.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
@@ -71,6 +72,7 @@ struct CameraState {
 
 bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
+bool freezeRecoveryEnabled = true;
 bool inLevel = false;
 bool inMainMenu = false;
 bool bsmlRegistered = false;
@@ -1218,6 +1220,7 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false) {
 void EnsureMenuTicker();
 
 void EnterLevel(char const* source) {
+  FreezeGuard::Cancel("EnterLevel");
   if (inLevel) {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "LIFECYCLE EnterLevel duplicate source=%s session=%d",
@@ -1306,6 +1309,7 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
 }
 
 void EnterMenu() {
+  FreezeGuard::Cancel("EnterMenu");
   if (inLevel) return;
   EnsureMenuTicker();
   const bool enteringMenuScene = !inMainMenu;
@@ -1407,6 +1411,13 @@ void RegisterGameplaySetupToggle() {
           });
           if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
 
+          auto freezeGuardToggle = BSML::Lite::CreateToggle(settingsParent, "Recover Frozen Menu Transitions", freezeRecoveryEnabled, [](bool value) {
+            freezeRecoveryEnabled = value;
+            getModConfig().FreezeRecovery.SetValue(value);
+            FreezeGuard::SetEnabled(value);
+          });
+          if (freezeGuardToggle) freezeGuardToggle->get_gameObject()->set_name("SeeThroughFreezeGuardToggle");
+
           BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
             passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
             WriteFloatConfig(kOpacityConfigKey, passthroughOpacity);
@@ -1447,6 +1458,7 @@ void RegisterGameplaySetupToggle() {
 } // namespace
 
 void SeeThroughRuntime::MenuTicker::Update() {
+  FreezeGuard::Pulse();
   if (inLevel) {
     // Inspect scene presence independently of enabled options. An alternative
     // gameplay manager may not invoke StandardLevelGameplayManager::OnDestroy.
@@ -1678,6 +1690,9 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_HandleSongDidFinish, &::GlobalNames
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy, &::GlobalNamespace::StandardLevelGameplayManager::OnDestroy, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   AndroidInfo("EXIT_TRACE OnDestroy BEFORE cleanup");
+  // SongDidFinish may run long before the scene transition. Arm when the
+  // gameplay manager is actually being destroyed.
+  FreezeGuard::Arm(gameplaySessionId);
   ExitLevel("OnDestroy");
   AndroidInfo("EXIT_TRACE OnDestroy BEFORE original");
   StandardLevelGameplayManager_OnDestroy(self);
@@ -1695,6 +1710,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
+  freezeRecoveryEnabled = getModConfig().FreezeRecovery.GetValue();
   passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
   passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
   passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
@@ -1709,6 +1725,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 // Called later on in the game loading - a good time to install function hooks
 MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("late_load entered");
+  FreezeGuard::SetEnabled(freezeRecoveryEnabled);
   i2c::functions::initialize();
   custom_types::Register::AutoRegister();
 
