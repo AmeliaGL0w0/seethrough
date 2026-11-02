@@ -726,7 +726,7 @@ GridCubeSide GridCubeGroupSide(::UnityEngine::Transform* item) {
 
 bool IsTrackedGridCubeRenderer(::UnityEngine::Renderer* renderer) {
   if (!renderer) return false;
-  for (auto const& entry : gridCubeRenderers)
+  for (auto& entry : gridCubeRenderers)
     if (entry.renderer &&
         static_cast<::UnityEngine::Renderer*>(entry.renderer) == renderer) return true;
   return false;
@@ -753,7 +753,7 @@ void RestoreGridCubeVisuals(bool sceneAlreadyUnloaded) {
                       gridCubeRenderers.size(), sceneAlreadyUnloaded, gridCubeEnableSuppressed);
   if (!sceneAlreadyUnloaded) {
     restoringGridCubeRenderers = true;
-    for (auto const& entry : gridCubeRenderers)
+    for (auto& entry : gridCubeRenderers)
       if (entry.renderer)
         entry.renderer->set_enabled(entry.originallyEnabled);
     restoringGridCubeRenderers = false;
