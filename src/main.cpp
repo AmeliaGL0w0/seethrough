@@ -125,18 +125,22 @@ struct HudTransformState {
 std::vector<HudTransformState> modifiedHudTransforms;
 int environmentCleanupDelayFrames = 0;
 int ringScanTick = 0;
-// Ring discovery only runs for the first wall-clock second after a gameplay
-// environment loads, including Campaign restarts. No polling afterward.
-std::chrono::steady_clock::time_point ringScanWindowStart =
-    std::chrono::steady_clock::now();
+// A one-second discovery window begins with the FIRST actual ring scan, not
+// GameplayCoreInstaller. Campaign can take >1 second to construct its scene,
+// leaving the old window expired before the first cleanup pass ran.
+std::chrono::steady_clock::time_point ringScanWindowStart{};
+bool ringScanWindowStarted = false;
 
 void ResetRingScanWindow() {
-  ringScanWindowStart = std::chrono::steady_clock::now();
+  // Re-arm the first scan after a new scene is created (including restart).
+  // No time passes against the ring budget until scene cleanup actually runs.
+  ringScanWindowStarted = false;
   ringScanTick = 0;
 }
 bool RingScanWindowOpen() {
-  return std::chrono::steady_clock::now() - ringScanWindowStart <
-         std::chrono::seconds(1);
+  return !ringScanWindowStarted ||
+         std::chrono::steady_clock::now() - ringScanWindowStart <
+             std::chrono::seconds(1);
 }
 int ringScanLogBudget = 12;
 int ringScanPathLogBudget = 10;
@@ -599,6 +603,12 @@ void RestoreHudLayout() {
 // Never disable TrackLaneRingsManager or any arbitrary GameCore renderers.
 void HideGameplayTrackLaneRings() {
   if (!inLevel || !gameplayPassthroughEnabled || !RingScanWindowOpen()) return;
+  if (!ringScanWindowStarted) {
+    ringScanWindowStart = std::chrono::steady_clock::now();
+    ringScanWindowStarted = true;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TRACK_RING_WINDOW first scan started session=%d", gameplaySessionId);
+  }
   auto rings = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TrackLaneRing*>(true);
   int detected = 0;
   int active = 0;
