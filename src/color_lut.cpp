@@ -161,9 +161,10 @@ void Apply(::GlobalNamespace::OVRPassthroughLayer* layer) {
   // Always force an opaque passthrough camera; do not expose an opacity slider.
   layer->set_textureOpacity(1.0f);
   auto overlay = layer->__cordl_internal_get_passthroughOverlay();
-  const int overlayId = overlay ? overlay->get_layerId() : -1;
+  auto* overlayPtr = overlay ? overlay.operator->() : nullptr;
+  const int overlayId = overlayPtr ? overlayPtr->get_layerId() : -1;
   if (!dirty && colorLut && appliedLayerPtr == layer &&
-      appliedOverlayPtr == overlay && appliedOverlayId == overlayId)
+      appliedOverlayPtr == overlayPtr && appliedOverlayId == overlayId)
     return;
 
   try {
@@ -177,7 +178,7 @@ void Apply(::GlobalNamespace::OVRPassthroughLayer* layer) {
     layer->SetColorLut(colorLut.ptr(), 1.0f);
     layer->SetStyleDirty();
     appliedLayerPtr = layer;
-    appliedOverlayPtr = overlay;
+    appliedOverlayPtr = overlayPtr;
     appliedOverlayId = overlayId;
     dirty = false;
     ++lutUpdates;
