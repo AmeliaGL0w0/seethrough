@@ -52,7 +52,6 @@ static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 namespace {
 constexpr std::string_view kGameplayEnabledConfigKey = "enabled";
 constexpr std::string_view kMenuEnabledConfigKey = "menu_enabled";
-constexpr std::string_view kDebugRestoreMenuCoreConfigKey = "debug_restore_menu_core_before_level";
 constexpr std::string_view kOpacityConfigKey = "opacity";
 constexpr std::string_view kBrightnessConfigKey = "brightness";
 constexpr std::string_view kContrastConfigKey = "contrast";
@@ -71,10 +70,6 @@ struct CameraState {
 
 bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
-// Debug switch: if false, keep the already-hidden MenuEnvironmentCore off
-// during gameplay startup. Always restore it on leaving gameplay or disabling
-// menu passthrough. Defaults to the safer immediate-restore behavior.
-bool restoreMenuCoreBeforeLevel = true;
 bool inLevel = false;
 bool inMainMenu = false;
 bool bsmlRegistered = false;
@@ -424,10 +419,6 @@ void WriteMenuEnabledConfig(bool value) {
     getModConfig().MenuEnabled.SetValue(value);
 }
 
-void WriteDebugRestoreMenuCoreConfig(bool value) {
-    getModConfig().DebugRestoreMenuCoreBeforeLevel.SetValue(value);
-}
-
 void WriteFloatConfig(std::string_view key, float value) {
     if (key == kOpacityConfigKey) getModConfig().Opacity.SetValue(value);
     else if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
@@ -700,10 +691,6 @@ std::string MenuObjectPath(::UnityEngine::Transform* item) {
   return path;
 }
 
-bool IsMenuEnvironmentCorePath(std::string_view path) {
-  return path == "Wrapper/MenuEnvironmentCore";
-}
-
 bool IsTestedMenuCleanupPath(std::string_view path) {
   static constexpr std::array<std::string_view, 7> targets = {
       "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/MenuFogRing",
@@ -827,21 +814,19 @@ void ApplyMenuDecorationsCleanup() {
   }
 }
 
-void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
-  std::vector<::UnityW<::UnityEngine::GameObject>> deferred;
+// Restore all originally active menu decorations, including MenuEnvironmentCore,
+// before gameplay. No debug override: this is the permanently enabled behavior.
+void RestoreHiddenMenuObjects() {
   int restored = 0;
   for (auto it = hiddenMenuObjects.rbegin(); it != hiddenMenuObjects.rend(); ++it) {
     if (!*it) continue; // Scene objects can be destroyed during transitions.
-    if (deferMenuCore && IsMenuEnvironmentCorePath(MenuObjectPath((*it)->get_transform()))) {
-      deferred.push_back(*it);
-      continue;
-    }
     (*it)->SetActive(true);
     ++restored;
   }
-  hiddenMenuObjects.swap(deferred);
-  if (restored || !hiddenMenuObjects.empty()) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP restore restored=%d deferred=%zu", restored, hiddenMenuObjects.size());
+  hiddenMenuObjects.clear();
+  if (restored) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_CLEANUP restore restored=%d", restored);
   }
 }
 
@@ -1057,14 +1042,13 @@ void ApplyEffectIfNeeded() {
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
 }
 
-void DisableEffect(bool enteringLevel = false) {
+void DisableEffect() {
   SetPassthroughVisible(false);
   RestoreCameraClears();
   RestoreHiddenSceneObjects();
-  // Debug A/B test: optionally leave MenuEnvironmentCore disabled through
-  // level startup. All other menu decorations are restored immediately, and
-  // the core is always restored when gameplay ends or the menu toggle is OFF.
-  RestoreHiddenMenuObjects(enteringLevel && !restoreMenuCoreBeforeLevel);
+  // Always restore MenuEnvironmentCore and other menu decorations before
+  // entering gameplay, as in the previously tested debug-toggle ON mode.
+  RestoreHiddenMenuObjects();
   RestoreHudLayout();
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
@@ -1072,9 +1056,9 @@ void DisableEffect(bool enteringLevel = false) {
 }
 
 void EnterLevel() {
-  // Disable menu passthrough before taking snapshots of gameplay cameras.
-  // The debug flag controls only restoration of MenuEnvironmentCore.
-  DisableEffect(true);
+  // Restore menu decorations and disable menu passthrough before capturing
+  // gameplay cameras; MenuEnvironmentCore is always restored here.
+  DisableEffect();
   inMainMenu = false;
   inLevel = true;
   environmentCleanupDelayFrames = 3;
@@ -1203,15 +1187,6 @@ void RegisterGameplaySetupToggle() {
             }
           });
           if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
-
-          auto debugRestoreToggle = BSML::Lite::CreateToggle(
-              settingsParent, "Debug: Restore Menu Core Before Level", restoreMenuCoreBeforeLevel, [](bool value) {
-                restoreMenuCoreBeforeLevel = value;
-                WriteDebugRestoreMenuCoreConfig(value);
-                __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_DEBUG restoreCoreBeforeLevel=%d", value);
-              });
-          if (debugRestoreToggle) debugRestoreToggle->get_gameObject()->set_name("TransparencyMenuCoreRestoreDebugToggle");
-
 
           BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
             passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
@@ -1395,7 +1370,6 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
-  restoreMenuCoreBeforeLevel = getModConfig().DebugRestoreMenuCoreBeforeLevel.GetValue();
   passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
   passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
   passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);

@@ -20,8 +20,8 @@ Test cases:
 2. Open Solo > player settings > Mods, toggle Main Menu Passthrough OFF then ON,
    and remain on that view. Passthrough should appear without backing out.
 3. Navigate back to the main menu and return to the Mods tab.
-4. Start a level and return to the menu, checking debug restore toggle both
-   ON and OFF on separate runs.
+4. Start a level and return to the menu. Verify that MenuEnvironmentCore
+   is always restored before gameplay (the former debug toggle is removed).
 5. Disable Main Menu Passthrough and confirm scenery is restored.
 
 A layer ID of zero means the passthrough overlay is not yet ready.
@@ -37,3 +37,14 @@ matches even when zero. `TRACK_RING path=Parent/Name` captures the first few
 runtime parent/name combinations. Rerun DefaultEnvironment / The First after
 boot, then OriginsEnvironment as a control; the logs can distinguish late
 instantiation from hierarchy mismatches. Component discovery is gameplay-only.
+
+### Final v0.2.7 Quest verification
+
+On The First / DefaultEnvironment, the user reported no remaining rings.
+The Quest log confirmed `TRACK_RING_SCAN detected=45 active=45 hidden=45`
+and successive scans reported `detected=45 active=0 hidden=0`.
+Menu cleanup also reported all seven intended scenery objects disabled.
+
+The menu-core restore-before-level behavior is now unconditional. The old
+`debug_restore_menu_core_before_level` config property is no longer read and
+can be left in existing user config files without affecting behavior.
