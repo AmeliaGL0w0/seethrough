@@ -25,6 +25,9 @@
 #include "GlobalNamespace/OVRPose.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
 #include "GlobalNamespace/TrackLaneRing.hpp"
+#include "GlobalNamespace/BeatmapCharacteristic.hpp"
+#include "GlobalNamespace/BeatLine.hpp"
+#include "GlobalNamespace/TubeBloomPrePassLight.hpp"
 #include "scotland2/shared/modloader.h"
 #include "UnityEngine/Camera.hpp"
 #include "UnityEngine/CameraClearFlags.hpp"
@@ -81,6 +84,13 @@ bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not in
 ::UnityW<::TMPro::TextMeshProUGUI> mapPolicyStatusText;
 bool inLevel = false;
 bool inMainMenu = false;
+// Based exclusively on the *launched* BeatmapKey, never on the selected song
+// or the environment name. Only 90/360 degree modes have their BeatLine
+// visuals suppressed; the BeatLineManager (including HUD rotation) stays live.
+bool rotationalBeatmapActive = false;
+int rotationalCharacteristic = -1;
+int beatLineSuppressedUpdates = 0;
+int beatLineSuppressionLogBudget = 4;
 bool bsmlRegistered = false;
 int sceneRefreshPasses = 0;
 bool passthroughUnsupportedLogged = false;
@@ -1251,6 +1261,8 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  beatLineSuppressedUpdates = 0;
+  beatLineSuppressionLogBudget = 4;
   if (!MapPolicy::IsGameplayPolicyActive()) {
     // Alternative installers can start gameplay without GameplayCoreInstaller.
     // Never borrow a stale custom-map selection as trusted metadata.
@@ -1333,6 +1345,11 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   exitTraceActive = false;
   inLevel = false;
   inMainMenu = false;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "BEAT_LINE gameplay exit session=%d characteristic=%d suppressedUpdates=%d",
+                      gameplaySessionId, rotationalCharacteristic, beatLineSuppressedUpdates);
+  rotationalBeatmapActive = false;
+  rotationalCharacteristic = -1;
   MapPolicy::EndGameplay();
   UpdateMapPolicyStatus();
   pendingAlternativeGameplay = false;
@@ -1656,13 +1673,25 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
   // Compare the *launched* beatmapKey against SongCore's selected difficulty.
   // If the metadata is stale or missing for a custom level, fail closed.
   auto sceneData = self->_sceneSetupData;
+  // Exact Beat Saber 1.45.3 characteristic values: 4 = 360Degree,
+  // 5 = 90Degree. Other characteristics (including Standard) are untouched.
+  rotationalBeatmapActive = false;
+  rotationalCharacteristic = -1;
   if (sceneData && sceneData->beatmapLevel) {
+    rotationalCharacteristic = static_cast<int>(sceneData->beatmapKey.characteristic);
+    rotationalBeatmapActive =
+        sceneData->beatmapKey.characteristic == ::GlobalNamespace::BeatmapCharacteristic::Degree90 ||
+        sceneData->beatmapKey.characteristic == ::GlobalNamespace::BeatmapCharacteristic::Degree360;
     const bool isCustom = static_cast<bool>(
         i2c::try_cast<SongCore::SongLoader::CustomBeatmapLevel*>(sceneData->beatmapLevel));
     MapPolicy::BeginGameplay(sceneData->beatmapKey, isCustom, gameplayPassthroughEnabled);
   } else {
     MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
   }
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "BEAT_LINE launched characteristic=%d rotational=%d passthroughAllowed=%d",
+                      rotationalCharacteristic, rotationalBeatmapActive,
+                      gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough());
   EnterLevel("GameplayCoreInstaller");
 }
 
@@ -1706,6 +1735,30 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     environmentCleanupDelayFrames = 3;
     sceneRefreshPasses = 12;
     ApplyEffectIfNeeded();
+  }
+}
+
+// BeatLineManager uses BeatLine rotation data for the flying HUD in 90/360
+// maps. Do not disable the manager or the pooled BeatLine GameObject: both
+// would interfere with note callbacks, rotation tracking and pool cleanup.
+// Hide ONLY the TubeBloomPrePassLight output after each vanilla update.
+// Vanilla Init/ManualUpdate still maintain all beat-line timings and pooling.
+// On passthrough OFF, the original update restores its original color.
+MAKE_HOOK_MATCH(BeatLine_ManualUpdate, &::GlobalNamespace::BeatLine::ManualUpdate,
+                void, ::GlobalNamespace::BeatLine* self, float songTime) {
+  BeatLine_ManualUpdate(self, songTime);
+  if (!self || !rotationalBeatmapActive || !EffectShouldRun()) return;
+  auto bloomLight = self->_tubeBloomPrePassLight;
+  if (!bloomLight) return;
+  auto color = bloomLight->get_color();
+  if (color.a <= 0.0f) return;
+  color.a = 0.0f;
+  bloomLight->set_color(color);
+  ++beatLineSuppressedUpdates;
+  if (beatLineSuppressionLogBudget-- > 0) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "BEAT_LINE suppressed visual characteristic=%d session=%d count=%d",
+                        rotationalCharacteristic, gameplaySessionId, beatLineSuppressedUpdates);
   }
 }
 
@@ -1789,6 +1842,7 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   INSTALL_HOOK(PaperLogger, MainMenuViewController_DidActivate);
   INSTALL_HOOK(PaperLogger, GameplayCoreInstaller_InstallBindings);
   INSTALL_HOOK(PaperLogger, EnvironmentSceneSetup_InstallBindings);
+  INSTALL_HOOK(PaperLogger, BeatLine_ManualUpdate);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_Update);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_HandleSongDidFinish);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_OnDestroy);
