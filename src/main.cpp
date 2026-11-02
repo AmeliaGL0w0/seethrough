@@ -4,6 +4,9 @@
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Settings.hpp"
 #include "bsml/shared/BSML/Components/Settings/ToggleSetting.hpp"
+#include "custom-types/shared/macros.hpp"
+#include "custom-types/shared/register.hpp"
+#include "UnityEngine/MonoBehaviour.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
 #include "GlobalNamespace/MainMenuViewController.hpp"
@@ -14,6 +17,7 @@
 #include "GlobalNamespace/OVRPlugin.hpp"
 #include "GlobalNamespace/OVRPose.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
+#include "GlobalNamespace/TrackLaneRing.hpp"
 #include "scotland2/shared/modloader.h"
 #include "UnityEngine/Camera.hpp"
 #include "UnityEngine/CameraClearFlags.hpp"
@@ -34,6 +38,13 @@
 #include <string_view>
 #include <vector>
 
+// A small persistent Unity component retries underlay creation/submission in
+// menus, where StandardLevelGameplayManager::Update never runs.
+DECLARE_CLASS_CODEGEN(SeeThroughRuntime, MenuTicker, ::UnityEngine::MonoBehaviour) {
+    DECLARE_INSTANCE_METHOD(void, Update);
+};
+DEFINE_TYPE(SeeThroughRuntime, MenuTicker);
+
 static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 // Stores the ID and version of our mod, and is sent to
 // the modloader upon startup
@@ -41,7 +52,6 @@ static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 namespace {
 constexpr std::string_view kGameplayEnabledConfigKey = "enabled";
 constexpr std::string_view kMenuEnabledConfigKey = "menu_enabled";
-constexpr std::string_view kDebugRestoreMenuCoreConfigKey = "debug_restore_menu_core_before_level";
 constexpr std::string_view kOpacityConfigKey = "opacity";
 constexpr std::string_view kBrightnessConfigKey = "brightness";
 constexpr std::string_view kContrastConfigKey = "contrast";
@@ -60,10 +70,6 @@ struct CameraState {
 
 bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
-// Debug switch: if false, keep the already-hidden MenuEnvironmentCore off
-// during gameplay startup. Always restore it on leaving gameplay or disabling
-// menu passthrough. Defaults to the safer immediate-restore behavior.
-bool restoreMenuCoreBeforeLevel = true;
 bool inLevel = false;
 bool inMainMenu = false;
 bool bsmlRegistered = false;
@@ -106,12 +112,20 @@ std::vector<::UnityW<::UnityEngine::GameObject>> hiddenSceneObjects;
 std::vector<::UnityW<::UnityEngine::GameObject>> hiddenMenuObjects;
 int menuDiscoveryLogBudget = 36;
 bool menuHierarchyDumped = false;
+::UnityW<::UnityEngine::GameObject> menuTickerObject;
+int menuTickerFrames = 0;
+int menuOverlayRetryFrames = 0;
+int menuOverlayRetryCycles = 0;
+bool menuSceneLoadedLastReported = false;
 struct HudTransformState {
   ::UnityW<::UnityEngine::Transform> transform;
   ::UnityEngine::Vector3 originalPosition;
 };
 std::vector<HudTransformState> modifiedHudTransforms;
 int environmentCleanupDelayFrames = 0;
+int ringScanTick = 0;
+int ringScanLogBudget = 12;
+int ringScanPathLogBudget = 10;
 
 
 bool EffectShouldRun() {
@@ -405,10 +419,6 @@ void WriteMenuEnabledConfig(bool value) {
     getModConfig().MenuEnabled.SetValue(value);
 }
 
-void WriteDebugRestoreMenuCoreConfig(bool value) {
-    getModConfig().DebugRestoreMenuCoreBeforeLevel.SetValue(value);
-}
-
 void WriteFloatConfig(std::string_view key, float value) {
     if (key == kOpacityConfigKey) getModConfig().Opacity.SetValue(value);
     else if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
@@ -524,6 +534,53 @@ void RestoreHudLayout() {
   modifiedHudTransforms.clear();
 }
 
+// Runtime TrackLaneRing components identify real environment rings regardless
+// of their instantiated names or parents. EnvInfo 0.12.8 lists DefaultEnvironment
+// rings at GameCore, but Quest may reparent or spawn them after level startup.
+// Never disable TrackLaneRingsManager or any arbitrary GameCore renderers.
+void HideGameplayTrackLaneRings() {
+  if (!inLevel || !gameplayPassthroughEnabled) return;
+  auto rings = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TrackLaneRing*>(true);
+  int detected = 0;
+  int active = 0;
+  int hidden = 0;
+  for (auto ring : rings) {
+    if (!ring) continue;
+    ++detected;
+    auto go = ring->get_gameObject();
+    if (!go) continue;
+    auto tr = go->get_transform();
+    if (ringScanPathLogBudget > 0 && tr) {
+      --ringScanPathLogBudget;
+      auto parent = tr->get_parent();
+      const std::string name = ObjectName(go);
+      const std::string parentName = ObjectName(parent);
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "TRACK_RING path=%s/%s activeSelf=%d activeHierarchy=%d",
+                          parentName.c_str(), name.c_str(), go->get_activeSelf(),
+                          go->get_activeInHierarchy());
+    }
+    if (!go->get_activeSelf()) continue;
+    ++active;
+    bool tracked = false;
+    for (auto existing : hiddenSceneObjects) {
+      if (existing && existing.operator->() == static_cast<::UnityEngine::GameObject*>(go)) {
+        tracked = true;
+        break;
+      }
+    }
+    if (!tracked) hiddenSceneObjects.push_back(go);
+    go->SetActive(false);
+    ++hidden;
+  }
+  if (hidden || ringScanLogBudget > 0) {
+    if (ringScanLogBudget > 0) --ringScanLogBudget;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TRACK_RING_SCAN detected=%d active=%d hidden=%d tick=%d",
+                        detected, active, hidden, ringScanTick);
+  }
+}
+
 // The Environment child containing a GameHUD is the scene's actual environment
 // root in EnvInfo. This deliberately avoids manipulating unrelated gameplay
 // hierarchy objects or every GameObject named Environment globally.
@@ -573,6 +630,9 @@ void ApplyEnvironmentAndHudLayout() {
       objectsHidden++;
     }
   }
+  // Component-based discovery also covers instantiated rings that are no longer
+  // direct children of GameCore or do not preserve their original clone names.
+  HideGameplayTrackLaneRings();
   if (!hudRoots) {
     static int missingHudRootWarnings = 3;
     if (missingHudRootWarnings-- > 0) {
@@ -629,10 +689,6 @@ std::string MenuObjectPath(::UnityEngine::Transform* item) {
     path = path.empty() ? name : name + "/" + path;
   }
   return path;
-}
-
-bool IsMenuEnvironmentCorePath(std::string_view path) {
-  return path == "Wrapper/MenuEnvironmentCore";
 }
 
 bool IsTestedMenuCleanupPath(std::string_view path) {
@@ -758,21 +814,19 @@ void ApplyMenuDecorationsCleanup() {
   }
 }
 
-void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
-  std::vector<::UnityW<::UnityEngine::GameObject>> deferred;
+// Restore all originally active menu decorations, including MenuEnvironmentCore,
+// before gameplay. No debug override: this is the permanently enabled behavior.
+void RestoreHiddenMenuObjects() {
   int restored = 0;
   for (auto it = hiddenMenuObjects.rbegin(); it != hiddenMenuObjects.rend(); ++it) {
     if (!*it) continue; // Scene objects can be destroyed during transitions.
-    if (deferMenuCore && IsMenuEnvironmentCorePath(MenuObjectPath((*it)->get_transform()))) {
-      deferred.push_back(*it);
-      continue;
-    }
     (*it)->SetActive(true);
     ++restored;
   }
-  hiddenMenuObjects.swap(deferred);
-  if (restored || !hiddenMenuObjects.empty()) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP restore restored=%d deferred=%zu", restored, hiddenMenuObjects.size());
+  hiddenMenuObjects.clear();
+  if (restored) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_CLEANUP restore restored=%d", restored);
   }
 }
 
@@ -988,27 +1042,30 @@ void ApplyEffectIfNeeded() {
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
 }
 
-void DisableEffect(bool enteringLevel = false) {
+void DisableEffect() {
   SetPassthroughVisible(false);
   RestoreCameraClears();
   RestoreHiddenSceneObjects();
-  // Debug A/B test: optionally leave MenuEnvironmentCore disabled through
-  // level startup. All other menu decorations are restored immediately, and
-  // the core is always restored when gameplay ends or the menu toggle is OFF.
-  RestoreHiddenMenuObjects(enteringLevel && !restoreMenuCoreBeforeLevel);
+  // Always restore MenuEnvironmentCore and other menu decorations before
+  // entering gameplay, as in the previously tested debug-toggle ON mode.
+  RestoreHiddenMenuObjects();
   RestoreHudLayout();
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
+  ringScanTick = 0;
 }
 
 void EnterLevel() {
-  // Disable menu passthrough before taking snapshots of gameplay cameras.
-  // The debug flag controls only restoration of MenuEnvironmentCore.
-  DisableEffect(true);
+  // Restore menu decorations and disable menu passthrough before capturing
+  // gameplay cameras; MenuEnvironmentCore is always restored here.
+  DisableEffect();
   inMainMenu = false;
   inLevel = true;
   environmentCleanupDelayFrames = 3;
   sceneRefreshPasses = 12;
+  ringScanTick = 0;
+  ringScanLogBudget = 12;
+  ringScanPathLogBudget = 10;
   passthroughLayerStateLogsRemaining = 8;
   directOverlayCreateAttemptsRemaining = 24;
   overlayCreateHookLogsRemaining = 8;
@@ -1016,6 +1073,28 @@ void EnterLevel() {
   directOverlaySubmitFrameIndex = 0;
   directOverlaySubmitLogsRemaining = 60;
   ApplyEffectIfNeeded();
+}
+
+bool IsActualMenuSceneLoaded() {
+  // The known active menu hierarchy is present in the Solo/Mods submenus as
+  // well as the main landing view. Use it as a scene sentinel instead of
+  // UnityEngine.Scene::get_isLoaded, unavailable in the Quest IL2CPP link.
+  return static_cast<bool>(::UnityEngine::GameObject::Find(
+      ::StringW("Wrapper/MenuEnvironmentManager")));
+}
+
+void EnsureMenuTicker() {
+  if (menuTickerObject) return;
+  auto gameObject = ::UnityEngine::GameObject::New_ctor(::StringW("SeeThroughMenuTicker"));
+  if (!gameObject) return;
+  ::UnityEngine::Object::DontDestroyOnLoad(gameObject);
+  if (!gameObject->AddComponent<SeeThroughRuntime::MenuTicker*>()) {
+    ::UnityEngine::Object::Destroy(gameObject);
+    AndroidInfo("MENU_TICKER failed to attach Unity Update component.");
+    return;
+  }
+  menuTickerObject = gameObject;
+  AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
 }
 
 void ExitLevel() {
@@ -1027,10 +1106,19 @@ void ExitLevel() {
 
 void EnterMenu() {
   if (inLevel) return;
-  // Restore a core deferred for debugging before a new menu cleanup pass.
-  // In normal operation this is already empty.
-  if (!hiddenMenuObjects.empty()) RestoreHiddenMenuObjects();
+  EnsureMenuTicker();
+  const bool enteringMenuScene = !inMainMenu;
+  // Only restore a core deferred for the gameplay transition when we
+  // actually enter the menu; UI navigation must not toggle scenery.
+  if (enteringMenuScene && !hiddenMenuObjects.empty()) RestoreHiddenMenuObjects();
   inMainMenu = true;
+  if (enteringMenuScene) {
+    menuOverlayRetryCycles = 0;
+    menuOverlayRetryFrames = 0;
+    directOverlayCreateAttemptsRemaining = 24;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
+  }
   if (menuPassthroughEnabled) ApplyEffectIfNeeded();
 }
 
@@ -1051,7 +1139,7 @@ void RegisterGameplaySetupToggle() {
   try {
     BSML::Init();
     bsmlRegistered = BSML::Register::RegisterGameplaySetupTab(
-        "Transparency",
+        "SeeThrough",
         [](UnityEngine::GameObject* parent, bool firstActivation) {
           if (!parent || !firstActivation) {
             return;
@@ -1082,23 +1170,23 @@ void RegisterGameplaySetupToggle() {
                                 "MENU_TOGGLE enabled=%d inLevel=%d inMainMenu=%d",
                                 value, inLevel, inMainMenu);
             if (!inLevel) {
-              // GameplaySetup settings live in a menu submenu; do not wait for
-              // MainMenuViewController::DidActivate to fire on navigation back.
-              inMainMenu = true;
-              if (value) menuHierarchyDumped = false; // Inspect the current menu once.
-              RefreshSettingEffect();
+              // This is a Mods tab inside the player/solo menu, not the
+              // MainMenuViewController. Detect the *scene*, not the active UI.
+              EnsureMenuTicker();
+              if (value) {
+                menuHierarchyDumped = false;
+                menuOverlayRetryFrames = 0;
+                menuOverlayRetryCycles = 0;
+                directOverlayCreateAttemptsRemaining = 24;
+                if (IsActualMenuSceneLoaded()) {
+                  EnterMenu();
+                } // Otherwise MenuTicker will activate once it loads.
+              } else {
+                RefreshSettingEffect(); // restores all originally active objects
+              }
             }
           });
           if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
-
-          auto debugRestoreToggle = BSML::Lite::CreateToggle(
-              settingsParent, "Debug: Restore Menu Core Before Level", restoreMenuCoreBeforeLevel, [](bool value) {
-                restoreMenuCoreBeforeLevel = value;
-                WriteDebugRestoreMenuCoreConfig(value);
-                __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_DEBUG restoreCoreBeforeLevel=%d", value);
-              });
-          if (debugRestoreToggle) debugRestoreToggle->get_gameObject()->set_name("TransparencyMenuCoreRestoreDebugToggle");
-
 
           BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
             passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
@@ -1138,6 +1226,44 @@ void RegisterGameplaySetupToggle() {
   }
 }
 } // namespace
+
+void SeeThroughRuntime::MenuTicker::Update() {
+  if (inLevel || !menuPassthroughEnabled) return;
+
+  // Look for the Unity scene every few frames, not just the "Solo / Party"
+  // MainMenuViewController activation. This covers all menu sub-screens.
+  if (++menuTickerFrames % 12 == 0) {
+    const bool menuLoaded = IsActualMenuSceneLoaded();
+    if (menuLoaded != menuSceneLoadedLastReported) {
+      menuSceneLoadedLastReported = menuLoaded;
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "MENU_TICKER sceneLoaded=%d inMainMenu=%d", menuLoaded, inMainMenu);
+    }
+    if (menuLoaded && !inMainMenu) EnterMenu();
+    else if (!menuLoaded && inMainMenu) {
+      DisableEffect();
+      inMainMenu = false;
+    }
+  }
+
+  if (!EffectShouldRun() || !passthroughLayer) return;
+  auto overlay = GetPassthroughOverlay();
+  if (overlay && overlay->get_layerId() != 0) {
+    // Gameplay already submits each frame. Do the same in all menu views.
+    SubmitOverlayLayerDirectly("MenuTicker");
+  } else if (++menuOverlayRetryFrames % 12 == 0) {
+    // Layer allocation may be delayed by the XR runtime for a few seconds.
+    // Bounded retry windows avoid giving up before Meta assigns a layerId.
+    if (directOverlayCreateAttemptsRemaining <= 0) {
+      if (menuOverlayRetryCycles >= 3) return;
+      ++menuOverlayRetryCycles;
+      directOverlayCreateAttemptsRemaining = 24;
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "MENU_TICKER overlay retry window=%d", menuOverlayRetryCycles);
+    }
+    TryCreateOverlayLayerDirectly("MenuTicker");
+  }
+}
 
 MAKE_HOOK_MATCH(OVROverlay_CreateLayer, &::GlobalNamespace::OVROverlay::CreateLayer, bool, ::GlobalNamespace::OVROverlay* self, int32_t mipLevels, int32_t sampleCount,
                 ::GlobalNamespace::OVRPlugin_EyeTextureFormat etFormat, int32_t flags, ::GlobalNamespace::OVRPlugin_Sizei size, ::GlobalNamespace::OVRPlugin_OverlayShape shape) {
@@ -1210,6 +1336,15 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
     }
   }
 
+  // Environment ring prefabs can be instantiated or reactivated well after
+  // the initial scene setup window. Catch them throughout gameplay, at a
+  // bounded interval rather than scanning all objects every frame.
+  if (inLevel && gameplayPassthroughEnabled) {
+    ++ringScanTick;
+    const int scanInterval = ringScanTick <= 900 ? 30 : 120;
+    if ((ringScanTick % scanInterval) == 0) HideGameplayTrackLaneRings();
+  }
+
   SubmitOverlayLayerDirectly("StandardLevelGameplayManager_Update");
 }
 
@@ -1235,7 +1370,6 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
-  restoreMenuCoreBeforeLevel = getModConfig().DebugRestoreMenuCoreBeforeLevel.GetValue();
   passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
   passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
   passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
@@ -1251,6 +1385,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("late_load entered");
   i2c::functions::initialize();
+  custom_types::Register::AutoRegister();
 
   PaperLogger.info("Installing hooks...");
 

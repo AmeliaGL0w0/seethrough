@@ -1,4 +1,4 @@
-name: Transparency Quest 1.45.3 build
+name: SeeThrough Quest 1.45.3 build
 
 on:
   push:
@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Check out Transparency
+      - name: Check out SeeThrough
         uses: actions/checkout@v4
 
       - name: Install Ninja
@@ -70,27 +70,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pwsh ./scripts/createqmod.ps1 Transparency
-          test -s Transparency.qmod
-          unzip -t Transparency.qmod
+          pwsh ./scripts/createqmod.ps1 SeeThrough
+          test -s SeeThrough.qmod
+          unzip -t SeeThrough.qmod
 
       - name: Upload QMOD
         uses: actions/upload-artifact@v4
         with:
-          name: Transparency-1.45.3-qmod
-          path: Transparency.qmod
+          name: SeeThrough-1.45.3-qmod
+          path: SeeThrough.qmod
           if-no-files-found: error
 
       - name: Upload stripped native library
         uses: actions/upload-artifact@v4
         with:
-          name: Transparency-1.45.3-so
+          name: SeeThrough-1.45.3-so
           path: build/libtransparency.so
           if-no-files-found: error
 
       - name: Upload debug library
         uses: actions/upload-artifact@v4
         with:
-          name: Transparency-1.45.3-debug
+          name: SeeThrough-1.45.3-debug
           path: build/debug/libtransparency.so
           if-no-files-found: error

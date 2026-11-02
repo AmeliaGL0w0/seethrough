@@ -1,22 +1,50 @@
-# Transparency 0.2.4 - Quest 1.45.3 menu cleanup test
+# SeeThrough v0.2.7 menu lifecycle diagnostics
 
-Based on the v0.2.3 Menu Probe source (preserves the existing overlay lifecycle,
-OVR CreateLayer/SubmitLayer, `MENU_PROBE` and Unity diagnostics).
+The previous v0.2.3/v0.2.4 diagnostics are retained.
 
-- Gameplay passthrough remains ON by default. Main Menu Passthrough remains OFF by default.
-- ONLY while Main Menu Passthrough is ON, disable these exact menu paths:
-  - `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/MenuFogRing`
-  - `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BackgroundGradient`
-  - `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BasicMenuGround`
-  - `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/Notes`
-  - `Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/PileOfNotes`
-  - `Wrapper/MenuEnvironmentCore`
-  - `Wrapper/MenuCore/Origin/MenuMainCamera/DustPS`
-- Does NOT touch `Logo`, `GlowLines`, fireworks, avatar objects, BSML, SiraUtil, or arbitrary renderers.
-- Saves and restores activeSelf=true objects on disabling menu passthrough.
-- **Debug: Restore Menu Core Before Level** (default ON) restores MenuEnvironmentCore on entering gameplay. Turn OFF to test keeping it disabled through level startup; it will be restored on exit (or disabling passthrough).
-- All `MENU_PROBE` geometry logging and OVR overlay diagnostics from v0.2.3 retained.
-- Missing paths are logged, not substituted with broad name matching.
+Expected logs under the legacy `Transparency` tag:
 
-Build with GitHub Actions workflow `.github/workflows/build.yml`. CI builds and packages `Transparency.qmod`.
-Local Android NDK/QPM dependencies are required for building locally.
+- `MENU_TOGGLE`: user toggled Main Menu Passthrough
+- `MENU_SCENE`: entered the menu scene
+- `MENU_TICKER`: persistent Update runner created, scene transition detected,
+  or another bounded OVR overlay retry window started
+- `MENU_PROBE`: diagnostic camera/menu renderer list
+- `MENU_CLEANUP`: each tested scenery object disabled/restored
+- `OVROverlay CreateLayer`: whether the compositor returned a valid layer ID
+- `OVROverlay SubmitLayer`: ongoing submission during gameplay and menus
+
+Test cases:
+
+1. Start Beat Saber with Main Menu Passthrough already ON, and remain in the
+   Solo / Party / Campaign main menu for a few seconds (no navigation).
+2. Open Solo > player settings > Mods, toggle Main Menu Passthrough OFF then ON,
+   and remain on that view. Passthrough should appear without backing out.
+3. Navigate back to the main menu and return to the Mods tab.
+4. Start a level and return to the menu. Verify that MenuEnvironmentCore
+   is always restored before gameplay (the former debug toggle is removed).
+5. Disable Main Menu Passthrough and confirm scenery is restored.
+
+A layer ID of zero means the passthrough overlay is not yet ready.
+The menu ticker periodically retries and should eventually log a nonzero ID;
+if it does not, preserve the log for analysis.
+
+No attempts are made here to fix GraphicsTweaks' UI alpha problem.
+
+### v0.2.7 gameplay ring diagnostics
+
+`TRACK_RING_SCAN detected=N active=M hidden=P tick=F` reports component
+matches even when zero. `TRACK_RING path=Parent/Name` captures the first few
+runtime parent/name combinations. Rerun DefaultEnvironment / The First after
+boot, then OriginsEnvironment as a control; the logs can distinguish late
+instantiation from hierarchy mismatches. Component discovery is gameplay-only.
+
+### Final v0.2.7 Quest verification
+
+On The First / DefaultEnvironment, the user reported no remaining rings.
+The Quest log confirmed `TRACK_RING_SCAN detected=45 active=45 hidden=45`
+and successive scans reported `detected=45 active=0 hidden=0`.
+Menu cleanup also reported all seven intended scenery objects disabled.
+
+The menu-core restore-before-level behavior is now unconditional. The old
+`debug_restore_menu_core_before_level` config property is no longer read and
+can be left in existing user config files without affecting behavior.
