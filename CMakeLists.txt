@@ -40,11 +40,17 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strip.cmake)
 # stop symbols leaking
 # TODO: Fix
 # add_link_options(-Wl, --exclude-libs, ALL)
+# CMake project(VERSION) accepts only numeric major.minor.patch, while the
+# QMOD package can use a semver prerelease suffix such as 0.3.0-alpha.1.
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" PACKAGE_VERSION_NUMERIC "${PACKAGE_VERSION}")
+if(PACKAGE_VERSION_NUMERIC STREQUAL "")
+        message(FATAL_ERROR "Invalid numeric prefix in package version: ${PACKAGE_VERSION}")
+endif()
 project( transparency
-        VERSION ${PACKAGE_VERSION})
+        VERSION ${PACKAGE_VERSION_NUMERIC})
 
 add_compile_definitions(MOD_ID="${CMAKE_PROJECT_NAME}")
-add_compile_definitions(VERSION="${CMAKE_PROJECT_VERSION}")
+add_compile_definitions(VERSION="${PACKAGE_VERSION}")
 
 # Set COMPILE_ID for qpm purposes
 set(COMPILE_ID ${CMAKE_PROJECT_NAME})
