@@ -15,7 +15,6 @@
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
 #include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
 #include "songcore/shared/SongLoader/CustomBeatmapLevel.hpp"
-#include "TMPro/TextMeshProUGUI.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Misc.hpp"
 #include "GlobalNamespace/MainMenuViewController.hpp"
 #include "GlobalNamespace/OVRCameraRig.hpp"
@@ -84,7 +83,6 @@ struct CameraState {
 
 bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
-::UnityW<::TMPro::TextMeshProUGUI> mapPolicyStatusText;
 bool inLevel = false;
 bool inMainMenu = false;
 // Alpha.4: song-finished is NOT scene teardown. Keep the passthrough
@@ -1431,11 +1429,6 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
 
 void EnsureMenuTicker();
 
-void UpdateMapPolicyStatus() {
-  if (mapPolicyStatusText)
-    mapPolicyStatusText->set_text(StringW(MapPolicy::StatusLine(gameplayPassthroughEnabled)));
-}
-
 void EnterLevel(char const* source) {
   FreezeGuard::Cancel("EnterLevel");
   if (inLevel) {
@@ -1483,7 +1476,6 @@ void EnterLevel(char const* source) {
   directOverlaySubmitFrameIndex = 0;
   directOverlaySubmitLogsRemaining = 60;
   ApplyEffectIfNeeded();
-  UpdateMapPolicyStatus();
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnterLevel complete source=%s session=%d", source, gameplaySessionId);
 }
@@ -1509,8 +1501,8 @@ void EnsureMenuTicker() {
   menuTickerObject = gameObject;
   AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
   // A single asynchronous .bplist download, even if the menu gets reopened.
-  // On completion the status UI refreshes for the currently selected beatmap.
-  PlaylistWhitelist::StartOnce(UpdateMapPolicyStatus);
+  // Keep the whitelist policy active without the alpha.1 diagnostic UI label.
+  PlaylistWhitelist::StartOnce(nullptr);
 }
 
 void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
@@ -1555,7 +1547,6 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   rotationalBeatmapActive = false;
   rotationalCharacteristic = -1;
   MapPolicy::EndGameplay();
-  UpdateMapPolicyStatus();
   pendingAlternativeGameplay = false;
   pendingAlternativeMenuAbsentSamples = 0;
   gameplaySawMenuDisappear = false;
@@ -1626,18 +1617,12 @@ void RegisterGameplaySetupToggle() {
           auto container = BSML::Lite::CreateScrollableSettingsContainer(parent->get_transform());
           auto settingsParent = container ? container->get_transform() : parent->get_transform();
 
-          mapPolicyStatusText = BSML::Lite::CreateText(
-              settingsParent, MapPolicy::StatusLine(gameplayPassthroughEnabled));
-          if (mapPolicyStatusText)
-            mapPolicyStatusText->set_fontSize(3.2f);
-
           auto mapOverrideToggle = BSML::Lite::CreateToggle(
               settingsParent, "Allow Passthrough on Modded Maps",
               getModConfig().AllowProtectedMaps.GetValue(), [](bool value) {
                 getModConfig().AllowProtectedMaps.SetValue(value);
                 MapPolicy::SetOverride(value);
-                UpdateMapPolicyStatus();
-              });
+                            });
           if (mapOverrideToggle)
             mapOverrideToggle->get_gameObject()->set_name("SeeThroughModdedMapOverrideToggle");
 
@@ -1654,8 +1639,7 @@ void RegisterGameplaySetupToggle() {
             gameplayPassthroughEnabled = value;
             WriteGameplayEnabledConfig(value);
             if (inLevel) RefreshSettingEffect();
-            UpdateMapPolicyStatus();
-          });
+                    });
           if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("TransparencyGameplayToggle");
 
           auto menuToggle = BSML::Lite::CreateToggle(settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
@@ -2108,7 +2092,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("late_load entered");
   FreezeGuard::SetEnabled(true); // Freeze recovery is always enabled. No user toggle.
-  MapPolicy::Initialize(getModConfig().AllowProtectedMaps.GetValue(), &UpdateMapPolicyStatus);
+  MapPolicy::Initialize(getModConfig().AllowProtectedMaps.GetValue(), nullptr);
   i2c::functions::initialize();
   custom_types::Register::AutoRegister();
 
