@@ -38,7 +38,12 @@ jobs:
           deps = {d['id']: d['versionRange'] for d in qpm['dependencies']}
           assert mod['packageVersion'] == '1.45.3_30054'
           assert deps['bs-cordl'].startswith('^4503.')
-          print('Target and codegen version verified')
+          expected_version = qpm['info']['version']
+          assert expected_version == '0.4.0-alpha.4', expected_version
+          assert mod['version'] == expected_version, (mod['version'], expected_version)
+          template = json.load(open('mod.template.json'))
+          assert template['version'] == '${version}', template['version']
+          print('Target, codegen and package version verified')
           PYCODE
           command -v qpm
           command -v pwsh
@@ -63,7 +68,9 @@ jobs:
           m = json.load(open('mod.json'))
           assert m['packageVersion'] == '1.45.3_30054', m['packageVersion']
           assert m['id'] == 'transparency'
-          print('QMOD manifest validated')
+          qpm = json.load(open('qpm.json'))
+          assert m['version'] == qpm['info']['version'], (m['version'], qpm['info']['version'])
+          print('QMOD manifest version validated:', m['version'])
           PYCODE
 
       - name: Package QMOD
