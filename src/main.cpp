@@ -72,7 +72,9 @@ struct CameraState {
 
 bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
-bool freezeRecoveryEnabled = true;
+// Debug A/B: OFF leaves only MenuEnvironmentCore hidden through gameplay
+// startup; ON (default) restores it before entering gameplay.
+bool restoreMenuCoreBeforeLevel = true;
 bool inLevel = false;
 bool inMainMenu = false;
 bool bsmlRegistered = false;
@@ -836,6 +838,10 @@ std::string MenuObjectPath(::UnityEngine::Transform* item) {
   return path;
 }
 
+bool IsMenuEnvironmentCorePath(std::string_view path) {
+  return path == "Wrapper/MenuEnvironmentCore";
+}
+
 bool IsTestedMenuCleanupPath(std::string_view path) {
   static constexpr std::array<std::string_view, 7> targets = {
       "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/MenuFogRing",
@@ -959,19 +965,26 @@ void ApplyMenuDecorationsCleanup() {
   }
 }
 
-// Restore all originally active menu decorations, including MenuEnvironmentCore,
-// before gameplay. No debug override: this is the permanently enabled behavior.
-void RestoreHiddenMenuObjects() {
+// Restore all normally, except when the legacy debug A/B setting explicitly
+// defers MenuEnvironmentCore during level startup. All other menu objects
+// restore immediately; the deferred core is restored on exit or menu return.
+void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
+  std::vector<::UnityW<::UnityEngine::GameObject>> deferred;
   int restored = 0;
   for (auto it = hiddenMenuObjects.rbegin(); it != hiddenMenuObjects.rend(); ++it) {
     if (!*it) continue; // Scene objects can be destroyed during transitions.
+    if (deferMenuCore && IsMenuEnvironmentCorePath(MenuObjectPath((*it)->get_transform()))) {
+      deferred.push_back(*it);
+      continue;
+    }
     (*it)->SetActive(true);
     ++restored;
   }
-  hiddenMenuObjects.clear();
-  if (restored) {
+  hiddenMenuObjects.swap(deferred);
+  if (restored || !hiddenMenuObjects.empty()) {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MENU_CLEANUP restore restored=%d", restored);
+                        "MENU_CLEANUP restore restored=%d deferred=%zu",
+                        restored, hiddenMenuObjects.size());
   }
 }
 
@@ -1187,7 +1200,7 @@ void ApplyEffectIfNeeded() {
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
 }
 
-void DisableEffect(bool gameplaySceneAlreadyUnloaded = false) {
+void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel = false) {
   // When Campaign returns without StandardLevelGameplayManager exit hooks,
   // by the time the menu is detected the gameplay scene has already unloaded.
   // UnityW wrapper pointer checks are not sufficient to safely call SetActive
@@ -1210,7 +1223,7 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false) {
     RestoreHudLayout();
   }
   if (exitTraceActive) AndroidInfo("EXIT_TRACE begin menu restore");
-  RestoreHiddenMenuObjects();
+  RestoreHiddenMenuObjects(enteringLevel && !restoreMenuCoreBeforeLevel);
   if (exitTraceActive) AndroidInfo("EXIT_TRACE completed menu restore; cleanup complete");
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
@@ -1238,7 +1251,9 @@ void EnterLevel(char const* source) {
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnterLevel begin source=%s session=%d menu=%d sceneTracked=%zu cameras=%zu",
                       source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
-  DisableEffect();
+  // Restore menu decorations before gameplay, except for the optional
+  // MenuEnvironmentCore A/B debug test.
+  DisableEffect(false, true);
   inMainMenu = false;
   inLevel = true;
   EnsureMenuTicker();
@@ -1411,12 +1426,13 @@ void RegisterGameplaySetupToggle() {
           });
           if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
 
-          auto freezeGuardToggle = BSML::Lite::CreateToggle(settingsParent, "Recover Frozen Menu Transitions", freezeRecoveryEnabled, [](bool value) {
-            freezeRecoveryEnabled = value;
-            getModConfig().FreezeRecovery.SetValue(value);
-            FreezeGuard::SetEnabled(value);
-          });
-          if (freezeGuardToggle) freezeGuardToggle->get_gameObject()->set_name("SeeThroughFreezeGuardToggle");
+          auto debugRestoreToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Debug: Restore Menu Core Before Level", restoreMenuCoreBeforeLevel, [](bool value) {
+                restoreMenuCoreBeforeLevel = value;
+                getModConfig().DebugRestoreMenuCoreBeforeLevel.SetValue(value);
+                __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_DEBUG restoreCoreBeforeLevel=%d", value);
+              });
+          if (debugRestoreToggle) debugRestoreToggle->get_gameObject()->set_name("TransparencyMenuCoreRestoreDebugToggle");
 
           BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
             passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
@@ -1710,7 +1726,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
-  freezeRecoveryEnabled = getModConfig().FreezeRecovery.GetValue();
+  restoreMenuCoreBeforeLevel = getModConfig().DebugRestoreMenuCoreBeforeLevel.GetValue();
   passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
   passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
   passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
@@ -1725,7 +1741,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 // Called later on in the game loading - a good time to install function hooks
 MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("late_load entered");
-  FreezeGuard::SetEnabled(freezeRecoveryEnabled);
+  FreezeGuard::SetEnabled(true); // Freeze recovery is always enabled. No user toggle.
   i2c::functions::initialize();
   custom_types::Register::AutoRegister();
 
