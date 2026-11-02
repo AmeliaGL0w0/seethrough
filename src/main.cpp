@@ -654,7 +654,7 @@ void ApplyEnvironmentAndHudLayout() {
     if (!tutorialRoot || ObjectName(tutorialRoot) != "Environment") continue;
     bool hasBackColumns = false, hasFloor = false, hasSceneSetup = false;
     for (auto child : transforms) {
-      if (!child || child->get_parent() != tutorialRoot) continue;
+      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
       auto name = ObjectName(child);
       if (name == "BackColumns") hasBackColumns = true;
       else if (name == "Floor") hasFloor = true;
@@ -667,7 +667,7 @@ void ApplyEnvironmentAndHudLayout() {
         "FakeMirrorSettings", "BakedReflectionProbeInstaller",
         "FakeMirrorObjectsInstaller", "SmallTrackLaneRings"};
     for (auto child : transforms) {
-      if (!child || child->get_parent() != tutorialRoot) continue;
+      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
       const auto name = ObjectName(child);
       if (std::find(tutorialKeep.begin(), tutorialKeep.end(), name) != tutorialKeep.end())
         continue;
