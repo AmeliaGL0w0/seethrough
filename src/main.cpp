@@ -1669,27 +1669,27 @@ void RegisterGameplaySetupToggle() {
                 "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
           }
 
-          addSpacer(11.0f);
+          addSpacer(6.0f);
           auto header = BSML::Lite::CreateText(settingsParent, "Passthrough customization");
           if (header) {
-            header->set_fontSize(4.0f);
+            header->set_fontSize(5.25f);
             header->set_alignment(::TMPro::TextAlignmentOptions::Center);
             header->set_enableWordWrapping(false);
             // Center the heading across a full settings-row width. The
             // real RectTransform height (not only the LayoutElement) is
             // essential when using Quest BSML's non-controlling scroll layout.
             auto rect = header->get_rectTransform();
-            if (rect) rect->set_sizeDelta({84.0f, 11.0f});
+            if (rect) rect->set_sizeDelta({84.0f, 12.0f});
             auto go = header->get_gameObject();
             auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
             if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
             if (layout) {
-              layout->set_minHeight(11.0f);
-              layout->set_preferredHeight(11.0f);
+              layout->set_minHeight(12.0f);
+              layout->set_preferredHeight(12.0f);
               layout->set_flexibleHeight(0.0f);
             }
           }
-          addSpacer(8.0f);
+          addSpacer(4.0f);
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.
