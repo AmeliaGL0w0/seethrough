@@ -1,6 +1,6 @@
 #include "map_policy.hpp"
 
-#include "SongCore.hpp"
+#include "songcore/shared/SongCore.hpp"
 #include "metacore/shared/game.hpp"
 #include "beatsaber-hook/shared/utils/typedefs-string.hpp"
 
