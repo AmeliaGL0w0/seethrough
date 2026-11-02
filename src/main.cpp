@@ -2,6 +2,7 @@
 #include "freeze_guard.hpp"
 #include "map_policy.hpp"
 #include "playlist_whitelist.hpp"
+#include "color_lut.hpp"
 
 #include "bsml/shared/BSML.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
@@ -49,6 +50,7 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <span>
 #include <vector>
 
 // A small persistent Unity component retries underlay creation/submission in
@@ -65,15 +67,11 @@ static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 namespace {
 constexpr std::string_view kGameplayEnabledConfigKey = "enabled";
 constexpr std::string_view kMenuEnabledConfigKey = "menu_enabled";
-constexpr std::string_view kOpacityConfigKey = "opacity";
 constexpr std::string_view kBrightnessConfigKey = "brightness";
 constexpr std::string_view kContrastConfigKey = "contrast";
-constexpr std::string_view kSaturationConfigKey = "saturation";
 constexpr std::string_view kPassthroughObjectName = "TransparencyPassthroughLayer";
-constexpr float kDefaultPassthroughOpacity = 0.30f;
-constexpr float kDefaultPassthroughBrightness = -0.20f;
-constexpr float kDefaultPassthroughContrast = 0.45f;
-constexpr float kDefaultPassthroughSaturation = -0.50f;
+constexpr float kDefaultPassthroughBrightness = 0.0f;
+constexpr float kDefaultPassthroughContrast = 0.0f;
 
 struct CameraState {
   ::UnityW<::UnityEngine::Camera> camera;
@@ -135,11 +133,16 @@ int overlaySubmitHookLogsRemaining = 24;
 int directOverlaySubmitFrameIndex = 0;
 int directOverlaySubmitLogsRemaining = 60;
 bool passthroughStyleLogged = false;
-bool passthroughBcsStyleFailedLogged = false;
-float passthroughOpacity = kDefaultPassthroughOpacity;
-float passthroughBrightness = kDefaultPassthroughBrightness;
-float passthroughContrast = kDefaultPassthroughContrast;
-float passthroughSaturation = kDefaultPassthroughSaturation;
+SeeThroughColor::Settings colorSettings{};
+::UnityW<::UnityEngine::GameObject> rgbModeGroup;
+::UnityW<::UnityEngine::GameObject> hslModeGroup;
+::UnityW<::UnityEngine::GameObject> hsvModeGroup;
+
+void RefreshModeGroups() {
+  if (rgbModeGroup) rgbModeGroup->SetActive(colorSettings.mode == SeeThroughColor::Mode::RGB);
+  if (hslModeGroup) hslModeGroup->SetActive(colorSettings.mode == SeeThroughColor::Mode::HSL);
+  if (hsvModeGroup) hsvModeGroup->SetActive(colorSettings.mode == SeeThroughColor::Mode::HSV);
+}
 
 ::UnityW<::GlobalNamespace::OVRPassthroughLayer> passthroughLayer;
 std::vector<CameraState> changedCameras;
@@ -212,31 +215,10 @@ bool EffectShouldRun() {
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
 
 void ApplyPassthroughVisualStyle() {
-  if (!passthroughLayer) {
-    return;
-  }
-
-  passthroughLayer->set_textureOpacity(passthroughOpacity);
-
-  try {
-    passthroughLayer->SetBrightnessContrastSaturation(passthroughBrightness, passthroughContrast, passthroughSaturation);
-  } catch (...) {
-    if (!passthroughBcsStyleFailedLogged) {
-      passthroughBcsStyleFailedLogged = true;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency", "Passthrough BCS style threw; using opacity-only style.");
-      PaperLogger.warn("Passthrough BCS style threw; using opacity-only style.");
-    }
-  }
-
-  passthroughLayer->SetStyleDirty();
-
-  if (!passthroughStyleLogged) {
-    passthroughStyleLogged = true;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "Passthrough visual style opacity=%.2f brightness=%.2f contrast=%.2f saturation=%.2f", passthroughOpacity,
-                        passthroughBrightness, passthroughContrast, passthroughSaturation);
-    PaperLogger.info("Passthrough visual style opacity={}, brightness={}, contrast={}, saturation={}", passthroughOpacity, passthroughBrightness, passthroughContrast,
-                     passthroughSaturation);
-  }
+  if (!passthroughLayer) return;
+  // Alpha.5 uses one combined OVR passthrough LUT for RGB/HSL/HSV plus
+  // brightness and contrast. All modes render with full opacity.
+  SeeThroughColor::Apply(passthroughLayer);
 }
 
 void LogPassthroughRuntimeState(char const* context) {
@@ -481,10 +463,8 @@ bool ReadEnabledConfig() {
 
 float ReadFloatConfig(std::string_view key, float fallback, float minValue, float maxValue) {
     float value = fallback;
-    if (key == kOpacityConfigKey) value = getModConfig().Opacity.GetValue();
-    else if (key == kBrightnessConfigKey) value = getModConfig().Brightness.GetValue();
+    if (key == kBrightnessConfigKey) value = getModConfig().Brightness.GetValue();
     else if (key == kContrastConfigKey) value = getModConfig().Contrast.GetValue();
-    else if (key == kSaturationConfigKey) value = getModConfig().Saturation.GetValue();
     return std::clamp(value, minValue, maxValue);
 }
 
@@ -497,10 +477,8 @@ void WriteMenuEnabledConfig(bool value) {
 }
 
 void WriteFloatConfig(std::string_view key, float value) {
-    if (key == kOpacityConfigKey) getModConfig().Opacity.SetValue(value);
-    else if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
+    if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
     else if (key == kContrastConfigKey) getModConfig().Contrast.SetValue(value);
-    else if (key == kSaturationConfigKey) getModConfig().Saturation.SetValue(value);
 }
 
 std::string ToLower(std::string value);
@@ -1616,81 +1594,156 @@ void RegisterGameplaySetupToggle() {
 
           auto container = BSML::Lite::CreateScrollableSettingsContainer(parent->get_transform());
           auto settingsParent = container ? container->get_transform() : parent->get_transform();
+          // Retain the existing Mods tab and rebuild its contents with a clean
+          // separation between passthrough policy and camera customization.
+
+          auto gameplayToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Gameplay Passthrough", gameplayPassthroughEnabled, [](bool value) {
+                RecoverStaleGameplayMenu("GameplayToggleRecovery");
+                gameplayPassthroughEnabled = value;
+                WriteGameplayEnabledConfig(value);
+                if (inLevel) RefreshSettingEffect();
+              });
+          if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("SeeThroughGameplayToggle");
+
+          auto menuToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
+                RecoverStaleGameplayMenu("MenuToggleRecovery");
+                menuPassthroughEnabled = value;
+                WriteMenuEnabledConfig(value);
+                if (!inLevel) {
+                  EnsureMenuTicker();
+                  if (value) {
+                    menuHierarchyDumped = false;
+                    menuOverlayRetryFrames = 0;
+                    menuOverlayRetryCycles = 0;
+                    directOverlayCreateAttemptsRemaining = 24;
+                    if (IsActualMenuSceneLoaded()) EnterMenu();
+                  } else {
+                    RefreshSettingEffect();
+                  }
+                }
+              });
+          if (menuToggle) menuToggle->get_gameObject()->set_name("SeeThroughMenuToggle");
+
+          auto spacer = BSML::Lite::CreateText(settingsParent, " ");
+          if (spacer) spacer->set_fontSize(2.0f);
 
           auto mapOverrideToggle = BSML::Lite::CreateToggle(
               settingsParent, "Allow Passthrough on Modded Maps",
               getModConfig().AllowProtectedMaps.GetValue(), [](bool value) {
                 getModConfig().AllowProtectedMaps.SetValue(value);
                 MapPolicy::SetOverride(value);
-                            });
-          if (mapOverrideToggle)
+              });
+          if (mapOverrideToggle) {
             mapOverrideToggle->get_gameObject()->set_name("SeeThroughModdedMapOverrideToggle");
+            BSML::Lite::AddHoverHint(mapOverrideToggle->get_transform(),
+                "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
+          }
 
-          auto applySliderChange = []() {
-            passthroughStyleLogged = false;
-            if (EffectShouldRun()) {
-              sceneRefreshPasses = 12;
-              ApplyEffectIfNeeded();
-            }
+          auto header = BSML::Lite::CreateText(settingsParent, "PASSTHROUGH CUSTOMIZATION");
+          if (header) header->set_fontSize(4.0f);
+
+          // Mode-specific groups are toggled, not regenerated. Each mode retains
+          // its saved adjustments when the dropdown switches color spaces.
+          static constexpr std::array<std::string_view, 3> modes = {"RGB", "HSL", "HSV"};
+          auto modeIndex = std::clamp(static_cast<int>(colorSettings.mode), 0, 2);
+          auto modeDropdown = BSML::Lite::CreateDropdown(
+              settingsParent, "Color Mode", modes[modeIndex],
+              std::span<std::string_view const>(modes), [](StringW selected) {
+                const std::string name = static_cast<std::string>(selected);
+                if (name == "RGB") colorSettings.mode = SeeThroughColor::Mode::RGB;
+                else if (name == "HSL") colorSettings.mode = SeeThroughColor::Mode::HSL;
+                else if (name == "HSV") colorSettings.mode = SeeThroughColor::Mode::HSV;
+                getModConfig().ColorMode.SetValue(static_cast<int>(colorSettings.mode));
+                RefreshModeGroups();
+                SeeThroughColor::SetSettings(colorSettings);
+                if (EffectShouldRun()) ApplyPassthroughVisualStyle();
+              });
+          if (modeDropdown) BSML::Lite::AddHoverHint(modeDropdown->get_transform(),
+              "Choose one color mode. Each mode saves its own settings.");
+
+          auto changeColor = []() {
+            SeeThroughColor::SetSettings(colorSettings);
+            if (EffectShouldRun()) ApplyPassthroughVisualStyle();
           };
 
-          auto gameplayToggle = BSML::Lite::CreateToggle(settingsParent, "Gameplay Passthrough", gameplayPassthroughEnabled, [](bool value) {
-            RecoverStaleGameplayMenu("GameplayToggleRecovery");
-            gameplayPassthroughEnabled = value;
-            WriteGameplayEnabledConfig(value);
-            if (inLevel) RefreshSettingEffect();
-                    });
-          if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("TransparencyGameplayToggle");
+          auto rgbLayout = BSML::Lite::CreateVerticalLayoutGroup(settingsParent);
+          rgbModeGroup = rgbLayout ? rgbLayout->get_gameObject() : nullptr;
+          if (rgbLayout) {
+            auto p = rgbLayout->get_transform();
+            BSML::Lite::CreateSliderSetting(p, "Red", 0.01f, colorSettings.rgbRed, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.rgbRed = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().RgbRed.SetValue(colorSettings.rgbRed);
+              changeColor();
+            });
+            BSML::Lite::CreateSliderSetting(p, "Green", 0.01f, colorSettings.rgbGreen, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.rgbGreen = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().RgbGreen.SetValue(colorSettings.rgbGreen);
+              changeColor();
+            });
+            BSML::Lite::CreateSliderSetting(p, "Blue", 0.01f, colorSettings.rgbBlue, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.rgbBlue = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().RgbBlue.SetValue(colorSettings.rgbBlue);
+              changeColor();
+            });
+          }
 
-          auto menuToggle = BSML::Lite::CreateToggle(settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
-            RecoverStaleGameplayMenu("MenuToggleRecovery");
-            menuPassthroughEnabled = value;
-            WriteMenuEnabledConfig(value);
-            __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                                "MENU_TOGGLE enabled=%d inLevel=%d inMainMenu=%d",
-                                value, inLevel, inMainMenu);
-            if (!inLevel) {
-              // This is a Mods tab inside the player/solo menu, not the
-              // MainMenuViewController. Detect the *scene*, not the active UI.
-              EnsureMenuTicker();
-              if (value) {
-                menuHierarchyDumped = false;
-                menuOverlayRetryFrames = 0;
-                menuOverlayRetryCycles = 0;
-                directOverlayCreateAttemptsRemaining = 24;
-                if (IsActualMenuSceneLoaded()) {
-                  EnterMenu();
-                } // Otherwise MenuTicker will activate once it loads.
-              } else {
-                RefreshSettingEffect(); // restores all originally active objects
-              }
-            }
-          });
-          if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
+          auto hslLayout = BSML::Lite::CreateVerticalLayoutGroup(settingsParent);
+          hslModeGroup = hslLayout ? hslLayout->get_gameObject() : nullptr;
+          if (hslLayout) {
+            auto p = hslLayout->get_transform();
+            BSML::Lite::CreateSliderSetting(p, "Hue", 1.0f, colorSettings.hslHue, -180.0f, 180.0f, 5.0f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hslHue = std::clamp(v, -180.0f, 180.0f);
+              getModConfig().HslHue.SetValue(colorSettings.hslHue);
+              changeColor();
+            });
+            BSML::Lite::CreateSliderSetting(p, "Saturation", 0.01f, colorSettings.hslSaturation, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hslSaturation = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().HslSaturation.SetValue(colorSettings.hslSaturation);
+              changeColor();
+            });
+            BSML::Lite::CreateSliderSetting(p, "Lightness", 0.01f, colorSettings.hslLightness, -1.0f, 1.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hslLightness = std::clamp(v, -1.0f, 1.0f);
+              getModConfig().HslLightness.SetValue(colorSettings.hslLightness);
+              changeColor();
+            });
+          }
 
-          BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
-            passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
-            WriteFloatConfig(kOpacityConfigKey, passthroughOpacity);
-            applySliderChange();
-          });
+          auto hsvLayout = BSML::Lite::CreateVerticalLayoutGroup(settingsParent);
+          hsvModeGroup = hsvLayout ? hsvLayout->get_gameObject() : nullptr;
+          if (hsvLayout) {
+            auto p = hsvLayout->get_transform();
+            BSML::Lite::CreateSliderSetting(p, "Hue", 1.0f, colorSettings.hsvHue, -180.0f, 180.0f, 5.0f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hsvHue = std::clamp(v, -180.0f, 180.0f);
+              getModConfig().HsvHue.SetValue(colorSettings.hsvHue);
+              changeColor();
+            });
+            BSML::Lite::CreateSliderSetting(p, "Saturation", 0.01f, colorSettings.hsvSaturation, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hsvSaturation = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().HsvSaturation.SetValue(colorSettings.hsvSaturation);
+              changeColor();
+            });
+            BSML::Lite::CreateSliderSetting(p, "Value", 0.01f, colorSettings.hsvValue, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hsvValue = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().HsvValue.SetValue(colorSettings.hsvValue);
+              changeColor();
+            });
+          }
+          RefreshModeGroups();
 
-          BSML::Lite::CreateSliderSetting(settingsParent, "Brightness", 0.01f, passthroughBrightness, -1.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
-            passthroughBrightness = std::clamp(value, -1.0f, 1.0f);
-            WriteFloatConfig(kBrightnessConfigKey, passthroughBrightness);
-            applySliderChange();
-          });
-
-          BSML::Lite::CreateSliderSetting(settingsParent, "Contrast", 0.01f, passthroughContrast, -1.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
-            passthroughContrast = std::clamp(value, -1.0f, 1.0f);
-            WriteFloatConfig(kContrastConfigKey, passthroughContrast);
-            applySliderChange();
-          });
-
-          BSML::Lite::CreateSliderSetting(settingsParent, "Saturation", 0.01f, passthroughSaturation, -1.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
-            passthroughSaturation = std::clamp(value, -1.0f, 1.0f);
-            WriteFloatConfig(kSaturationConfigKey, passthroughSaturation);
-            applySliderChange();
-          });
+          BSML::Lite::CreateSliderSetting(settingsParent, "Brightness", 0.01f,
+              colorSettings.brightness, -1.0f, 1.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+                colorSettings.brightness = std::clamp(v, -1.0f, 1.0f);
+                WriteFloatConfig(kBrightnessConfigKey, colorSettings.brightness);
+                changeColor();
+              });
+          BSML::Lite::CreateSliderSetting(settingsParent, "Contrast", 0.01f,
+              colorSettings.contrast, -1.0f, 1.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+                colorSettings.contrast = std::clamp(v, -1.0f, 1.0f);
+                WriteFloatConfig(kContrastConfigKey, colorSettings.contrast);
+                changeColor();
+              });
         },
         BSML::MenuType::All);
   } catch (...) {
@@ -2077,10 +2130,20 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
-  passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
-  passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
-  passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
-  passthroughSaturation = ReadFloatConfig(kSaturationConfigKey, kDefaultPassthroughSaturation, -1.0f, 1.0f);
+  colorSettings.mode = static_cast<SeeThroughColor::Mode>(
+      std::clamp(getModConfig().ColorMode.GetValue(), 0, 2));
+  colorSettings.rgbRed = std::clamp(getModConfig().RgbRed.GetValue(), 0.0f, 2.0f);
+  colorSettings.rgbGreen = std::clamp(getModConfig().RgbGreen.GetValue(), 0.0f, 2.0f);
+  colorSettings.rgbBlue = std::clamp(getModConfig().RgbBlue.GetValue(), 0.0f, 2.0f);
+  colorSettings.hslHue = std::clamp(getModConfig().HslHue.GetValue(), -180.0f, 180.0f);
+  colorSettings.hslSaturation = std::clamp(getModConfig().HslSaturation.GetValue(), 0.0f, 2.0f);
+  colorSettings.hslLightness = std::clamp(getModConfig().HslLightness.GetValue(), -1.0f, 1.0f);
+  colorSettings.hsvHue = std::clamp(getModConfig().HsvHue.GetValue(), -180.0f, 180.0f);
+  colorSettings.hsvSaturation = std::clamp(getModConfig().HsvSaturation.GetValue(), 0.0f, 2.0f);
+  colorSettings.hsvValue = std::clamp(getModConfig().HsvValue.GetValue(), 0.0f, 2.0f);
+  colorSettings.brightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
+  colorSettings.contrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
+  SeeThroughColor::SetSettings(colorSettings);
 
   // File logging
   Paper::Logger::RegisterFileContextId(PaperLogger.tag);
