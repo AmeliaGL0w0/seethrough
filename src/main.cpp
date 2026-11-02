@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -124,6 +125,19 @@ struct HudTransformState {
 std::vector<HudTransformState> modifiedHudTransforms;
 int environmentCleanupDelayFrames = 0;
 int ringScanTick = 0;
+// Ring discovery only runs for the first wall-clock second after a gameplay
+// environment loads, including Campaign restarts. No polling afterward.
+std::chrono::steady_clock::time_point ringScanWindowStart =
+    std::chrono::steady_clock::now();
+
+void ResetRingScanWindow() {
+  ringScanWindowStart = std::chrono::steady_clock::now();
+  ringScanTick = 0;
+}
+bool RingScanWindowOpen() {
+  return std::chrono::steady_clock::now() - ringScanWindowStart <
+         std::chrono::seconds(1);
+}
 int ringScanLogBudget = 12;
 int ringScanPathLogBudget = 10;
 int gameplaySessionId = 0;
@@ -584,7 +598,7 @@ void RestoreHudLayout() {
 // rings at GameCore, but Quest may reparent or spawn them after level startup.
 // Never disable TrackLaneRingsManager or any arbitrary GameCore renderers.
 void HideGameplayTrackLaneRings() {
-  if (!inLevel || !gameplayPassthroughEnabled) return;
+  if (!inLevel || !gameplayPassthroughEnabled || !RingScanWindowOpen()) return;
   auto rings = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TrackLaneRing*>(true);
   int detected = 0;
   int active = 0;
@@ -1217,7 +1231,7 @@ void EnterLevel(char const* source) {
   EnsureMenuTicker();
   environmentCleanupDelayFrames = 3;
   sceneRefreshPasses = 12;
-  ringScanTick = 0;
+  ResetRingScanWindow();
   ringScanLogBudget = 12;
   ringScanPathLogBudget = 10;
   passthroughLayerStateLogsRemaining = 8;
@@ -1470,7 +1484,8 @@ void SeeThroughRuntime::MenuTicker::Update() {
       }
       // Check for dynamically spawned TrackLaneRing objects less frequently
       // than the original Campaign fallback; no full environment traversal.
-      if (gameplayFallbackTick % 120 == 0) HideGameplayTrackLaneRings();
+      if (RingScanWindowOpen() && gameplayFallbackTick % 120 == 0)
+        HideGameplayTrackLaneRings();
       SubmitOverlayLayerDirectly("GameplayTickerFallback");
     }
     return;
@@ -1610,7 +1625,7 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     alternativeGameplayCleanupPasses = 0;
     alternativeGameplayCleanupAttempts = 0;
     gameplayFallbackTick = 0;
-    ringScanTick = 0;
+    ResetRingScanWindow();
     environmentCleanupDelayFrames = 3;
     sceneRefreshPasses = 12;
     ApplyEffectIfNeeded();
@@ -1632,13 +1647,11 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
     }
   }
 
-  // Environment ring prefabs can be instantiated or reactivated well after
-  // the initial scene setup window. Catch them throughout gameplay, at a
-  // bounded interval rather than scanning all objects every frame.
-  if (inLevel && gameplayPassthroughEnabled) {
+  // Scan recently spawned rings only during the first second of each
+  // environment load, then stop polling entirely. Restart reopens the window.
+  if (inLevel && gameplayPassthroughEnabled && RingScanWindowOpen()) {
     ++ringScanTick;
-    const int scanInterval = ringScanTick <= 900 ? 30 : 120;
-    if ((ringScanTick % scanInterval) == 0) HideGameplayTrackLaneRings();
+    if ((ringScanTick % 30) == 0) HideGameplayTrackLaneRings();
   }
 
   SubmitOverlayLayerDirectly("StandardLevelGameplayManager_Update");
