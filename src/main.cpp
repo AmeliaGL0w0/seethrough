@@ -126,6 +126,10 @@ int environmentCleanupDelayFrames = 0;
 int ringScanTick = 0;
 int ringScanLogBudget = 12;
 int ringScanPathLogBudget = 10;
+int gameplaySessionId = 0;
+int gameplayFallbackTick = 0;
+int gameplayFallbackLogBudget = 24;
+bool exitTraceActive = false;
 
 
 bool EffectShouldRun() {
@@ -1043,24 +1047,42 @@ void ApplyEffectIfNeeded() {
 }
 
 void DisableEffect() {
+  // Step-by-step exit trace helps locate freezes in restoration or OVR teardown.
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE begin overlay disable");
   SetPassthroughVisible(false);
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed overlay disable; begin camera restore");
   RestoreCameraClears();
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed camera restore; begin scene restore");
   RestoreHiddenSceneObjects();
-  // Always restore MenuEnvironmentCore and other menu decorations before
-  // entering gameplay, as in the previously tested debug-toggle ON mode.
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed scene restore; begin menu restore");
   RestoreHiddenMenuObjects();
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed menu restore; begin HUD restore");
   RestoreHudLayout();
+  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed HUD restore");
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
   ringScanTick = 0;
 }
 
-void EnterLevel() {
-  // Restore menu decorations and disable menu passthrough before capturing
-  // gameplay cameras; MenuEnvironmentCore is always restored here.
+void EnsureMenuTicker();
+
+void EnterLevel(char const* source) {
+  if (inLevel) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LIFECYCLE EnterLevel duplicate source=%s session=%d",
+                        source, gameplaySessionId);
+    return;
+  }
+  ++gameplaySessionId;
+  gameplayFallbackTick = 0;
+  gameplayFallbackLogBudget = 24;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE EnterLevel begin source=%s session=%d menu=%d sceneTracked=%zu cameras=%zu",
+                      source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
   DisableEffect();
   inMainMenu = false;
   inLevel = true;
+  EnsureMenuTicker();
   environmentCleanupDelayFrames = 3;
   sceneRefreshPasses = 12;
   ringScanTick = 0;
@@ -1073,6 +1095,8 @@ void EnterLevel() {
   directOverlaySubmitFrameIndex = 0;
   directOverlaySubmitLogsRemaining = 60;
   ApplyEffectIfNeeded();
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE EnterLevel complete source=%s session=%d", source, gameplaySessionId);
 }
 
 bool IsActualMenuSceneLoaded() {
@@ -1097,11 +1121,27 @@ void EnsureMenuTicker() {
   AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
 }
 
-void ExitLevel() {
+void ExitLevel(char const* source) {
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "EXIT_TRACE requested source=%s session=%d inLevel=%d",
+                      source, gameplaySessionId, inLevel);
+  // SongDidFinish and OnDestroy can both fire in one session; never repeat
+  // OVR disable or GameObject restoration in the second callback.
+  if (!inLevel) {
+    AndroidInfo("EXIT_TRACE skipped duplicate exit");
+    return;
+  }
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "EXIT_TRACE cleanup begin source=%s session=%d sceneObjects=%zu menuObjects=%zu cameras=%zu hud=%zu",
+                      source, gameplaySessionId, hiddenSceneObjects.size(), hiddenMenuObjects.size(),
+                      changedCameras.size(), modifiedHudTransforms.size());
+  exitTraceActive = true;
   DisableEffect();
+  exitTraceActive = false;
   inLevel = false;
-  // Wait for actual MainMenuViewController activation before touching menu UI.
   inMainMenu = false;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "EXIT_TRACE cleanup complete source=%s session=%d", source, gameplaySessionId);
 }
 
 void EnterMenu() {
@@ -1228,7 +1268,29 @@ void RegisterGameplaySetupToggle() {
 } // namespace
 
 void SeeThroughRuntime::MenuTicker::Update() {
-  if (inLevel || !menuPassthroughEnabled) return;
+  if (inLevel) {
+    // Alternative gameplay managers may lack StandardLevelGameplayManager
+    // updates; maintain the underlay in a bounded fallback.
+    if (++gameplayFallbackTick % 30 != 0) return;
+    const bool hasStandardManager = static_cast<bool>(
+        ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::StandardLevelGameplayManager*>(true));
+    if (gameplayFallbackLogBudget > 0) {
+      --gameplayFallbackLogBudget;
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "LIFECYCLE gameplay ticker session=%d standardManager=%d menuScene=%d overlay=%d refresh=%d",
+                          gameplaySessionId, hasStandardManager, IsActualMenuSceneLoaded(),
+                          passthroughLayer ? 1 : 0, sceneRefreshPasses);
+    }
+    if (!hasStandardManager && gameplayPassthroughEnabled) {
+      if (environmentCleanupDelayFrames > 0) environmentCleanupDelayFrames = 0;
+      if (sceneRefreshPasses > 0) --sceneRefreshPasses;
+      ApplyEffectIfNeeded();
+      HideGameplayTrackLaneRings();
+      SubmitOverlayLayerDirectly("GameplayTickerFallback");
+    }
+    return;
+  }
+  if (!menuPassthroughEnabled) return;
 
   // Look for the Unity scene every few frames, not just the "Solo / Party"
   // MainMenuViewController activation. This covers all menu sub-screens.
@@ -1304,16 +1366,32 @@ MAKE_HOOK_MATCH(OVROverlay_SubmitLayer, &::GlobalNamespace::OVROverlay::SubmitLa
 MAKE_HOOK_MATCH(MainMenuViewController_DidActivate, &::GlobalNamespace::MainMenuViewController::DidActivate, void,
                 ::GlobalNamespace::MainMenuViewController* self, bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
   MainMenuViewController_DidActivate(self, firstActivation, addedToHierarchy, screenSystemEnabling);
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE MainMenu DidActivate inLevel=%d session=%d", inLevel, gameplaySessionId);
+  if (inLevel) ExitLevel("MainMenuActivationFallback");
   EnterMenu();
 }
 
 MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::GameplayCoreInstaller::InstallBindings, void, ::GlobalNamespace::GameplayCoreInstaller* self) {
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE GameplayCoreInstaller begin inLevel=%d", inLevel);
   GameplayCoreInstaller_InstallBindings(self);
-  EnterLevel();
+  AndroidInfo("LIFECYCLE GameplayCoreInstaller original complete");
+  EnterLevel("GameplayCoreInstaller");
 }
 
 MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::EnvironmentSceneSetup::InstallBindings, void, ::GlobalNamespace::EnvironmentSceneSetup* self) {
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE EnvironmentSceneSetup begin inLevel=%d inMenu=%d",
+                      inLevel, inMainMenu);
   EnvironmentSceneSetup_InstallBindings(self);
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
+                      inLevel);
+  // Nonstandard gameplay installers may skip GameplayCoreInstaller.
+  if (!inLevel && !IsActualMenuSceneLoaded()) {
+    EnterLevel("EnvironmentSceneSetupFallback");
+  }
   if (inLevel) {
     environmentCleanupDelayFrames = 3;
     sceneRefreshPasses = 12;
@@ -1350,13 +1428,19 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_HandleSongDidFinish, &::GlobalNamespace::StandardLevelGameplayManager::HandleSongDidFinish, void,
                 ::GlobalNamespace::StandardLevelGameplayManager* self) {
-  ExitLevel();
+  AndroidInfo("EXIT_TRACE HandleSongDidFinish BEFORE cleanup");
+  ExitLevel("HandleSongDidFinish");
+  AndroidInfo("EXIT_TRACE HandleSongDidFinish BEFORE original");
   StandardLevelGameplayManager_HandleSongDidFinish(self);
+  AndroidInfo("EXIT_TRACE HandleSongDidFinish AFTER original");
 }
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy, &::GlobalNamespace::StandardLevelGameplayManager::OnDestroy, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
-  ExitLevel();
+  AndroidInfo("EXIT_TRACE OnDestroy BEFORE cleanup");
+  ExitLevel("OnDestroy");
+  AndroidInfo("EXIT_TRACE OnDestroy BEFORE original");
   StandardLevelGameplayManager_OnDestroy(self);
+  AndroidInfo("EXIT_TRACE OnDestroy AFTER original");
 }
 
 // Loads the config from disk using our modInfo, then returns it for use
