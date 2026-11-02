@@ -716,8 +716,9 @@ void ApplyEnvironmentAndHudLayout() {
     for (auto child : transforms) {
       if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
       const auto name = ObjectName(child);
-      if (std::find(tutorialKeep.begin(), tutorialKeep.end(), name) != tutorialKeep.end())
-        continue;
+      if (std::find(tutorialKeep.begin(), tutorialKeep.end(), name) != tutorialKeep.end() ||
+          ContainsGameplayUI(child, transforms))
+        continue; // Never disable tutorial/campaign HUD-containing branches.
       auto go = child->get_gameObject();
       if (!go || !go->get_activeSelf()) continue;
       hiddenSceneObjects.push_back(go);
