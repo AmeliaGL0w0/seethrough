@@ -1,5 +1,6 @@
 #include "main.hpp"
 #include "freeze_guard.hpp"
+#include "map_policy.hpp"
 
 #include "bsml/shared/BSML.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
@@ -10,6 +11,11 @@
 #include "UnityEngine/MonoBehaviour.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
+#include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
+#include "SongLoader/CustomBeatmapLevel.hpp"
+#include "TMPro/TextMeshProUGUI.hpp"
+#include "bsml/shared/BSML-Lite/Creation/Misc.hpp"
+#include "beatsaber-hook/shared/utils/typedefs-string.hpp"
 #include "GlobalNamespace/MainMenuViewController.hpp"
 #include "GlobalNamespace/OVRCameraRig.hpp"
 #include "GlobalNamespace/OVRManager.hpp"
@@ -72,6 +78,7 @@ struct CameraState {
 
 bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
+::UnityW<::TMPro::TextMeshProUGUI> mapPolicyStatusText;
 bool inLevel = false;
 bool inMainMenu = false;
 bool bsmlRegistered = false;
@@ -166,7 +173,8 @@ int alternativeGameplayCleanupAttempts = 0;
 
 
 bool EffectShouldRun() {
-  return (inLevel && gameplayPassthroughEnabled) || (!inLevel && inMainMenu && menuPassthroughEnabled);
+  return (inLevel && gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough()) ||
+         (!inLevel && inMainMenu && menuPassthroughEnabled);
 }
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
@@ -1229,6 +1237,11 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
 
 void EnsureMenuTicker();
 
+void UpdateMapPolicyStatus() {
+  if (mapPolicyStatusText)
+    mapPolicyStatusText->set_text(il2cpp_utils::newcsstr(MapPolicy::StatusLine(gameplayPassthroughEnabled)));
+}
+
 void EnterLevel(char const* source) {
   FreezeGuard::Cancel("EnterLevel");
   if (inLevel) {
@@ -1238,6 +1251,11 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  if (!MapPolicy::IsGameplayPolicyActive()) {
+    // Alternative installers can start gameplay without GameplayCoreInstaller.
+    // Never borrow a stale custom-map selection as trusted metadata.
+    MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
+  }
   gameplayFallbackTick = 0;
   gameplayFallbackLogBudget = 24;
   pendingAlternativeGameplay = false;
@@ -1266,6 +1284,7 @@ void EnterLevel(char const* source) {
   directOverlaySubmitFrameIndex = 0;
   directOverlaySubmitLogsRemaining = 60;
   ApplyEffectIfNeeded();
+  UpdateMapPolicyStatus();
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnterLevel complete source=%s session=%d", source, gameplaySessionId);
 }
@@ -1311,6 +1330,8 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   exitTraceActive = false;
   inLevel = false;
   inMainMenu = false;
+  MapPolicy::EndGameplay();
+  UpdateMapPolicyStatus();
   pendingAlternativeGameplay = false;
   pendingAlternativeMenuAbsentSamples = 0;
   gameplaySawMenuDisappear = false;
@@ -1381,6 +1402,21 @@ void RegisterGameplaySetupToggle() {
           auto container = BSML::Lite::CreateScrollableSettingsContainer(parent->get_transform());
           auto settingsParent = container ? container->get_transform() : parent->get_transform();
 
+          mapPolicyStatusText = BSML::Lite::CreateText(
+              settingsParent, MapPolicy::StatusLine(gameplayPassthroughEnabled));
+          if (mapPolicyStatusText)
+            mapPolicyStatusText->set_fontSize(3.2f);
+
+          auto mapOverrideToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Allow Passthrough on Modded Maps",
+              getModConfig().AllowProtectedMaps.GetValue(), [](bool value) {
+                getModConfig().AllowProtectedMaps.SetValue(value);
+                MapPolicy::SetOverride(value);
+                UpdateMapPolicyStatus();
+              });
+          if (mapOverrideToggle)
+            mapOverrideToggle->get_gameObject()->set_name("SeeThroughModdedMapOverrideToggle");
+
           auto applySliderChange = []() {
             passthroughStyleLogged = false;
             if (EffectShouldRun()) {
@@ -1394,6 +1430,7 @@ void RegisterGameplaySetupToggle() {
             gameplayPassthroughEnabled = value;
             WriteGameplayEnabledConfig(value);
             if (inLevel) RefreshSettingEffect();
+            UpdateMapPolicyStatus();
           });
           if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("TransparencyGameplayToggle");
 
@@ -1613,6 +1650,16 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
                       "LIFECYCLE GameplayCoreInstaller begin inLevel=%d", inLevel);
   GameplayCoreInstaller_InstallBindings(self);
   AndroidInfo("LIFECYCLE GameplayCoreInstaller original complete");
+  // Compare the *launched* beatmapKey against SongCore's selected difficulty.
+  // If the metadata is stale or missing for a custom level, fail closed.
+  auto sceneData = self->_sceneSetupData;
+  if (sceneData && sceneData->beatmapLevel) {
+    const bool isCustom = static_cast<bool>(
+        i2c::try_cast<SongCore::SongLoader::CustomBeatmapLevel*>(sceneData->beatmapLevel));
+    MapPolicy::BeginGameplay(sceneData->beatmapKey, isCustom, gameplayPassthroughEnabled);
+  } else {
+    MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
+  }
   EnterLevel("GameplayCoreInstaller");
 }
 
@@ -1730,6 +1777,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("late_load entered");
   FreezeGuard::SetEnabled(true); // Freeze recovery is always enabled. No user toggle.
+  MapPolicy::Initialize(getModConfig().AllowProtectedMaps.GetValue(), &UpdateMapPolicyStatus);
   i2c::functions::initialize();
   custom_types::Register::AutoRegister();
 

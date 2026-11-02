@@ -6,7 +6,7 @@
   "info": {
     "name": "SeeThrough",
     "id": "transparency",
-    "version": "0.3.0-alpha.7",
+    "version": "0.4.0-alpha.1",
     "url": null,
     "additionalData": {
       "overrideSoName": "libtransparency.so",
@@ -107,6 +107,21 @@
       "additionalData": {
         "private": true
       }
+    },
+    {
+      "id": "songcore",
+      "versionRange": "^1.3.5",
+      "additionalData": {}
+    },
+    {
+      "id": "metacore-bs",
+      "versionRange": "^1.0.2",
+      "additionalData": {}
+    },
+    {
+      "id": "metacore",
+      "versionRange": "^2.0.6",
+      "additionalData": {}
     }
   ]
 }
