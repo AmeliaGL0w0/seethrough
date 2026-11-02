@@ -11,6 +11,7 @@
 #include "custom-types/shared/register.hpp"
 #include "UnityEngine/MonoBehaviour.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
+#include "GlobalNamespace/EnvironmentSceneSetupData.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
 #include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
 #include "songcore/shared/SongLoader/CustomBeatmapLevel.hpp"
@@ -87,6 +88,22 @@ bool inMainMenu = false;
 // Based exclusively on the *launched* BeatmapKey, never on the selected song
 // or the environment name. Only 90/360 degree modes have their BeatLine
 // visuals suppressed; the BeatLineManager (including HUD rotation) stays live.
+// GridEnvironment alpha.3 lifecycle. The scene ID comes from actual
+// EnvironmentSceneSetupData, not a guessed level ID or an object name.
+bool gridEnvironmentActive = false;
+std::string gridEnvironmentName;
+int gridCubeScanBudget = 0;
+int gridCubeScanNumber = 0;
+int gridCubeLogBudget = 0;
+int gridCubeEnableSuppressed = 0;
+int gridCubeGroupsLeft = 0, gridCubeGroupsRight = 0, gridCubeGroupsFront = 0;
+struct GridCubeRendererState {
+  ::UnityW<::UnityEngine::Renderer> renderer;
+  bool originallyEnabled;
+};
+std::vector<GridCubeRendererState> gridCubeRenderers;
+bool restoringGridCubeRenderers = false;
+
 bool rotationalBeatmapActive = false;
 int rotationalCharacteristic = -1;
 int beatLineSuppressedUpdates = 0;
@@ -669,6 +686,141 @@ void HideGameplayTrackLaneRings() {
   }
 }
 
+// Alpha.3 deliberately preserves the GridEnvironment GameObjects and their
+// animation / event / FloatFX controllers. Only Renderer.enabled is changed.
+// The exact Quest 1.45.3 hierarchy must be learned from GRID_CUBE_PROBE logs.
+// Do not assume PC naming conventions or a "TP" variant suffix.
+//
+// Searches are bounded to three setup passes per scene load, never per-frame.
+std::string GridCubePath(::UnityEngine::Transform* item) {
+  std::string path;
+  for (int depth = 0; item && depth < 12; ++depth, item = item->get_parent()) {
+    auto name = ObjectName(item);
+    path = name + (path.empty() ? "" : "/" + path);
+  }
+  return path;
+}
+
+enum class GridCubeSide { None, Left, Right, Front };
+
+GridCubeSide GridCubeGroupSide(::UnityEngine::Transform* item) {
+  // Candidates are scoped first to the *loaded GridEnvironment scene*.
+  // Reject any gameplay-related hierarchy even when object names contain
+  // Cube, Left, Right or Front.
+  for (int depth = 0; item && depth < 20; ++depth, item = item->get_parent()) {
+    auto name = ToLower(ObjectName(item));
+    if (name.find("note") != std::string::npos ||
+        name.find("saber") != std::string::npos ||
+        name.find("hud") != std::string::npos ||
+        name.find("score") != std::string::npos ||
+        name.find("obstacle") != std::string::npos ||
+        name.find("player") != std::string::npos) return GridCubeSide::None;
+    const bool cube = name.find("cube") != std::string::npos;
+    if (!cube) continue;
+    if (name.find("left") != std::string::npos) return GridCubeSide::Left;
+    if (name.find("right") != std::string::npos) return GridCubeSide::Right;
+    if (name.find("front") != std::string::npos) return GridCubeSide::Front;
+  }
+  return GridCubeSide::None;
+}
+
+bool IsTrackedGridCubeRenderer(::UnityEngine::Renderer* renderer) {
+  if (!renderer) return false;
+  for (auto const& entry : gridCubeRenderers)
+    if (entry.renderer &&
+        static_cast<::UnityEngine::Renderer*>(entry.renderer) == renderer) return true;
+  return false;
+}
+
+void ClearGridCubeRendererReferences(char const* reason) {
+  // Called only after the old scene has unloaded / during replacement.
+  // Never access a Unity object that might have been destroyed by unloading.
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "GRID_CUBE reset refs reason=%s tracked=%zu blockedEnable=%d",
+                      reason, gridCubeRenderers.size(), gridCubeEnableSuppressed);
+  gridCubeRenderers.clear();
+  gridCubeScanNumber = 0;
+  gridCubeScanBudget = 3;
+  gridCubeLogBudget = 60;
+  gridCubeEnableSuppressed = 0;
+  gridCubeGroupsLeft = gridCubeGroupsRight = gridCubeGroupsFront = 0;
+}
+
+void RestoreGridCubeVisuals(bool sceneAlreadyUnloaded) {
+  if (gridCubeRenderers.empty()) return;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "GRID_CUBE restore tracked=%zu sceneUnloaded=%d blockedEnable=%d",
+                      gridCubeRenderers.size(), sceneAlreadyUnloaded, gridCubeEnableSuppressed);
+  if (!sceneAlreadyUnloaded) {
+    restoringGridCubeRenderers = true;
+    for (auto const& entry : gridCubeRenderers)
+      if (entry.renderer)
+        entry.renderer->set_enabled(entry.originallyEnabled);
+    restoringGridCubeRenderers = false;
+  }
+  gridCubeRenderers.clear();
+}
+
+void HideGridCubeVisuals() {
+  if (!inLevel || !gridEnvironmentActive || !EffectShouldRun() ||
+      gridCubeScanBudget <= 0) return;
+  --gridCubeScanBudget;
+  ++gridCubeScanNumber;
+  int discovered = 0, newlyTracked = 0, newlyDisabled = 0;
+
+  // Diagnostic paths for GRID-01. We log the actual scene objects rather
+  // than assuming that the variant names end in TP.
+  if (gridCubeScanNumber == 1) {
+    auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+    for (auto item : transforms) {
+      if (!item || gridCubeLogBudget <= 0) continue;
+      const auto name = ToLower(ObjectName(item));
+      if (name.find("cube") == std::string::npos) continue;
+      --gridCubeLogBudget;
+      const std::string path = GridCubePath(item);
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "GRID_CUBE_PROBE path=%s active=%d",
+                          path.c_str(), item->get_gameObject()->get_activeInHierarchy());
+    }
+  }
+
+  auto renderers = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Renderer*>(true);
+  for (auto renderer : renderers) {
+    if (!renderer) continue;
+    auto go = renderer->get_gameObject();
+    if (!go) continue;
+    auto transform = go->get_transform();
+    const auto side = GridCubeGroupSide(transform);
+    if (side == GridCubeSide::None) continue;
+    ++discovered;
+    if (IsTrackedGridCubeRenderer(renderer)) continue;
+    gridCubeRenderers.push_back({renderer, renderer->get_enabled()});
+    ++newlyTracked;
+    if (side == GridCubeSide::Left) ++gridCubeGroupsLeft;
+    if (side == GridCubeSide::Right) ++gridCubeGroupsRight;
+    if (side == GridCubeSide::Front) ++gridCubeGroupsFront;
+    if (renderer->get_enabled()) {
+      renderer->set_enabled(false);
+      ++newlyDisabled;
+    }
+    if (gridCubeLogBudget > 0) {
+      --gridCubeLogBudget;
+      const std::string path = GridCubePath(transform);
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "GRID_CUBE_VISUAL side=%d path=%s originalEnabled=%d",
+                          static_cast<int>(side), path.c_str(),
+                          gridCubeRenderers.back().originallyEnabled);
+    }
+  }
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "GRID_CUBE_SCAN pass=%d discovered=%d newlyTracked=%d newlyDisabled=%d total=%zu left=%d right=%d front=%d remaining=%d",
+                      gridCubeScanNumber, discovered, newlyTracked, newlyDisabled,
+                      gridCubeRenderers.size(), gridCubeGroupsLeft, gridCubeGroupsRight,
+                      gridCubeGroupsFront, gridCubeScanBudget);
+}
+
+// End of GridEnvironment alpha.3 renderer lifecycle.
+
 // The Environment child containing a GameHUD is the scene's actual environment
 // root in EnvInfo. This deliberately avoids manipulating unrelated gameplay
 // hierarchy objects or every GameObject named Environment globally.
@@ -792,6 +944,10 @@ void ApplyEnvironmentAndHudLayout() {
                           tutorialHidden);
     }
   }
+  // GridEnvironment FloatFX sets may exist inactive at level startup.
+  // A bounded scan captures active and inactive renderer variants without
+  // stopping their underlying controllers or callbacks.
+  HideGridCubeVisuals();
   // Component-based discovery also covers instantiated rings that are no longer
   // direct children of GameCore or do not preserve their original clone names.
   HideGameplayTrackLaneRings();
@@ -1223,6 +1379,7 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
   if (exitTraceActive) AndroidInfo("EXIT_TRACE begin overlay disable");
   SetPassthroughVisible(false);
   if (exitTraceActive) AndroidInfo("EXIT_TRACE completed overlay disable; begin camera restore");
+  RestoreGridCubeVisuals(gameplaySceneAlreadyUnloaded);
   if (gameplaySceneAlreadyUnloaded) {
     __android_log_print(ANDROID_LOG_WARN, "Transparency",
                         "EXIT_TRACE scene already unloaded: discarding %zu gameplay objects, %zu HUD transforms and %zu camera states",
@@ -1261,6 +1418,7 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  ClearGridCubeRendererReferences("EnterLevel");
   beatLineSuppressedUpdates = 0;
   beatLineSuppressionLogBudget = 4;
   if (!MapPolicy::IsGameplayPolicyActive()) {
@@ -1345,6 +1503,8 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   exitTraceActive = false;
   inLevel = false;
   inMainMenu = false;
+  gridEnvironmentActive = false;
+  gridEnvironmentName.clear();
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "BEAT_LINE gameplay exit session=%d characteristic=%d suppressedUpdates=%d",
                       gameplaySessionId, rotationalCharacteristic, beatLineSuppressedUpdates);
@@ -1699,6 +1859,14 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup begin inLevel=%d inMenu=%d",
                       inLevel, inMainMenu);
+  // Data is supplied by the game's actual EnvironmentSceneSetup installer.
+  // This gates visual changes to GridEnvironment, not arbitrary "Cube" names.
+  auto sceneSetup = self->_sceneSetupData;
+  gridEnvironmentName = sceneSetup ? ToStdString(sceneSetup->environmentSerializedName) : "";
+  gridEnvironmentActive = gridEnvironmentName == "GridEnvironment";
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "GRID_ENV detected scene=%s grid=%d inLevel=%d",
+                      gridEnvironmentName.c_str(), gridEnvironmentActive, inLevel);
   EnvironmentSceneSetup_InstallBindings(self);
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
@@ -1728,6 +1896,7 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
     changedCameras.clear();
+    ClearGridCubeRendererReferences("EnvironmentSceneSetup replaced scene");
     alternativeGameplayCleanupPasses = 0;
     alternativeGameplayCleanupAttempts = 0;
     gameplayFallbackTick = 0;
@@ -1736,6 +1905,23 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     sceneRefreshPasses = 12;
     ApplyEffectIfNeeded();
   }
+}
+
+// FloatFX may re-enable a renderer when a motion variant activates.
+// Keep its output suppressed without disabling the animation controller
+// or searching the full hierarchy again. Cheap pointer check on set_enabled.
+MAKE_HOOK_MATCH(GridCube_Renderer_set_enabled, &::UnityEngine::Renderer::set_enabled,
+                void, ::UnityEngine::Renderer* self, bool enabled) {
+  if (enabled && !restoringGridCubeRenderers && gridEnvironmentActive &&
+      inLevel && EffectShouldRun() && IsTrackedGridCubeRenderer(self)) {
+    enabled = false;
+    ++gridCubeEnableSuppressed;
+    if (gridCubeEnableSuppressed <= 8)
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "GRID_CUBE_BLOCK_REENABLE session=%d count=%d",
+                          gameplaySessionId, gridCubeEnableSuppressed);
+  }
+  GridCube_Renderer_set_enabled(self, enabled);
 }
 
 // BeatLineManager uses BeatLine rotation data for the flying HUD in 90/360
@@ -1842,6 +2028,7 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   INSTALL_HOOK(PaperLogger, MainMenuViewController_DidActivate);
   INSTALL_HOOK(PaperLogger, GameplayCoreInstaller_InstallBindings);
   INSTALL_HOOK(PaperLogger, EnvironmentSceneSetup_InstallBindings);
+  INSTALL_HOOK(PaperLogger, GridCube_Renderer_set_enabled);
   INSTALL_HOOK(PaperLogger, BeatLine_ManualUpdate);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_Update);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_HandleSongDidFinish);
