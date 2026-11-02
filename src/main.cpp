@@ -92,6 +92,10 @@ bool inMainMenu = false;
 // EnvironmentSceneSetupData, not a guessed level ID or an object name.
 bool gridEnvironmentActive = false;
 std::string gridEnvironmentName;
+// EnvInfo 0.12.8: GridEnvironment.[0]Environment.[25] through [30].
+// Destruction is intentionally permanent for the loaded gameplay scene.
+bool gridCubeRootsDestroyed = false;
+int gridCubeDestroyAttempts = 0;
 int gridCubeScanBudget = 0;
 int gridCubeScanNumber = 0;
 int gridCubeLogBudget = 0;
@@ -739,6 +743,8 @@ void ClearGridCubeRendererReferences(char const* reason) {
                       "GRID_CUBE reset refs reason=%s tracked=%zu blockedEnable=%d",
                       reason, gridCubeRenderers.size(), gridCubeEnableSuppressed);
   gridCubeRenderers.clear();
+  gridCubeRootsDestroyed = false;
+  gridCubeDestroyAttempts = 0;
   gridCubeScanNumber = 0;
   gridCubeScanBudget = 3;
   gridCubeLogBudget = 60;
@@ -761,7 +767,80 @@ void RestoreGridCubeVisuals(bool sceneAlreadyUnloaded) {
   gridCubeRenderers.clear();
 }
 
+
+constexpr std::array<std::string_view, 6> kGridCubeRootNames = {
+    "Cube2dFront", "Cube2dFrontTP_Variant",
+    "Cube2dLeft", "Cube2dLeftTP_Variant",
+    "Cube2dRight", "Cube2dRightTP_Variant",
+};
+
+bool IsGridCubeRootName(std::string_view name) {
+  return std::find(kGridCubeRootNames.begin(), kGridCubeRootNames.end(), name) != kGridCubeRootNames.end();
+}
+
+// These six *direct* Environment children are EnvInfo IDs [25] through [30].
+// Unlike renderer suppression, destroying a root also removes its TubeBloom
+// pre-pass laser components and all its inactive FloatFX variants.
+//
+// Resolve by name and parent (not live sibling index, which other mods can
+// shift); require the scene's regular setup markers and all six exact names
+// before making any irreversible changes.
+template <class Transforms>
+void DestroyGridCubeRoots(Transforms const& transforms) {
+  if (!inLevel || !gridEnvironmentActive || !EffectShouldRun() || gridCubeRootsDestroyed)
+    return;
+
+  ++gridCubeDestroyAttempts;
+  for (auto candidate : transforms) {
+    if (!candidate || ObjectName(candidate) != "Environment") continue;
+    std::array<::UnityEngine::GameObject*, 6> roots{};
+    bool hasSceneSetup = false, hasCoreLighting = false;
+    for (auto child : transforms) {
+      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != candidate) continue;
+      const std::string name = ObjectName(child);
+      if (name == "SceneSetup") hasSceneSetup = true;
+      if (name == "CoreLighting") hasCoreLighting = true;
+      for (size_t i = 0; i < kGridCubeRootNames.size(); ++i)
+        if (name == kGridCubeRootNames[i]) roots[i] = child->get_gameObject();
+    }
+    if (!hasSceneSetup || !hasCoreLighting) continue;
+
+    int found = 0;
+    for (auto root : roots) if (root) ++found;
+    if (found != static_cast<int>(roots.size())) {
+      if (gridCubeDestroyAttempts <= 3)
+        __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                            "GRID_CUBE_DESTROY_SKIP attempt=%d matched=%d/6 scene=%s",
+                            gridCubeDestroyAttempts, found, gridEnvironmentName.c_str());
+      continue;
+    }
+
+    // Mark done before deactivation in case a Unity callback re-enters cleanup.
+    gridCubeRootsDestroyed = true;
+    for (size_t i = 0; i < roots.size(); ++i) {
+      auto go = roots[i];
+      if (!go) continue;
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "GRID_CUBE_DESTROY index=%zu name=%s scene=%s",
+                          i + 25, kGridCubeRootNames[i].data(), gridEnvironmentName.c_str());
+      // Destroy() is end-of-frame; deactivate now so no bloom can reappear.
+      go->SetActive(false);
+      ::UnityEngine::Object::Destroy(go);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "GRID_CUBE_DESTROY_DONE count=6 session=%d", gameplaySessionId);
+    return;
+  }
+  if (gridCubeDestroyAttempts <= 3)
+    __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                        "GRID_CUBE_DESTROY_SKIP attempt=%d no verified Environment root",
+                        gridCubeDestroyAttempts);
+}
+
 void HideGridCubeVisuals() {
+  // If the EnvInfo root destruction succeeded there is nothing to suppress.
+  // Keep the earlier bounded renderer fallback for hierarchy mismatches only.
+  if (gridCubeRootsDestroyed) return;
   if (!inLevel || !gridEnvironmentActive || !EffectShouldRun() ||
       gridCubeScanBudget <= 0) return;
   --gridCubeScanBudget;
@@ -826,6 +905,7 @@ void HideGridCubeVisuals() {
 // hierarchy objects or every GameObject named Environment globally.
 void ApplyEnvironmentAndHudLayout() {
   auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+  DestroyGridCubeRoots(transforms);
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
   for (auto candidate : transforms) {
     if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
@@ -865,6 +945,9 @@ void ApplyEnvironmentAndHudLayout() {
       if (!child || child->get_parent() != environment) continue;
       if (child == candidate) continue;
       const auto name = ObjectName(child);
+      // Destroy() is deferred until the frame ends. Do not register the six
+      // doomed cube roots for later SetActive(true) restoration.
+      if (gridCubeRootsDestroyed && gridEnvironmentActive && IsGridCubeRootName(name)) continue;
       // Preserve game initialization/DI infrastructure. LightWithIdManager
       // remains alive because gameplay event callbacks may depend on it.
       // We disable actual lighting and its visual effect objects, not its registry.
@@ -944,9 +1027,8 @@ void ApplyEnvironmentAndHudLayout() {
                           tutorialHidden);
     }
   }
-  // GridEnvironment FloatFX sets may exist inactive at level startup.
-  // A bounded scan captures active and inactive renderer variants without
-  // stopping their underlying controllers or callbacks.
+  // Exact EnvInfo roots are destroyed, including their TubeBloom lasers.
+  // The old renderer-only pass runs solely if exact root verification failed.
   HideGridCubeVisuals();
   // Component-based discovery also covers instantiated rings that are no longer
   // direct children of GameCore or do not preserve their original clone names.
