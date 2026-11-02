@@ -44,7 +44,7 @@ jobs:
           assert mod['packageVersion'] == '1.45.3_30054'
           assert deps['bs-cordl'].startswith('^4503.')
           expected_version = qpm['info']['version']
-          assert expected_version == '0.4.0-alpha.4', expected_version
+          assert expected_version.startswith('0.4.0-alpha.'), expected_version
           assert mod['version'] == expected_version, (mod['version'], expected_version)
           template = json.load(open('mod.template.json'))
           assert template['version'] == '${version}', template['version']
