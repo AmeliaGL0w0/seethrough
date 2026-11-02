@@ -72,9 +72,6 @@ struct CameraState {
 
 bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
-// Debug A/B: OFF leaves only MenuEnvironmentCore hidden through gameplay
-// startup; ON (default) restores it before entering gameplay.
-bool restoreMenuCoreBeforeLevel = true;
 bool inLevel = false;
 bool inMainMenu = false;
 bool bsmlRegistered = false;
@@ -965,9 +962,9 @@ void ApplyMenuDecorationsCleanup() {
   }
 }
 
-// Restore all normally, except when the legacy debug A/B setting explicitly
-// defers MenuEnvironmentCore during level startup. All other menu objects
-// restore immediately; the deferred core is restored on exit or menu return.
+// Before gameplay, leave MenuEnvironmentCore hidden to prevent menu fog and
+// other menu visuals from leaking into vanilla level scenery. All other menu
+// decorations restore immediately. The core is restored on exit or menu return.
 void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
   std::vector<::UnityW<::UnityEngine::GameObject>> deferred;
   int restored = 0;
@@ -1223,7 +1220,7 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
     RestoreHudLayout();
   }
   if (exitTraceActive) AndroidInfo("EXIT_TRACE begin menu restore");
-  RestoreHiddenMenuObjects(enteringLevel && !restoreMenuCoreBeforeLevel);
+  RestoreHiddenMenuObjects(enteringLevel);
   if (exitTraceActive) AndroidInfo("EXIT_TRACE completed menu restore; cleanup complete");
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
@@ -1251,8 +1248,8 @@ void EnterLevel(char const* source) {
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnterLevel begin source=%s session=%d menu=%d sceneTracked=%zu cameras=%zu",
                       source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
-  // Restore menu decorations before gameplay, except for the optional
-  // MenuEnvironmentCore A/B debug test.
+  // Restore menu decorations before gameplay, but keep MenuEnvironmentCore
+  // disabled until gameplay exits to prevent menu fog leaking into levels.
   DisableEffect(false, true);
   inMainMenu = false;
   inLevel = true;
@@ -1425,14 +1422,6 @@ void RegisterGameplaySetupToggle() {
             }
           });
           if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
-
-          auto debugRestoreToggle = BSML::Lite::CreateToggle(
-              settingsParent, "Debug: Restore Menu Core Before Level", restoreMenuCoreBeforeLevel, [](bool value) {
-                restoreMenuCoreBeforeLevel = value;
-                getModConfig().DebugRestoreMenuCoreBeforeLevel.SetValue(value);
-                __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_DEBUG restoreCoreBeforeLevel=%d", value);
-              });
-          if (debugRestoreToggle) debugRestoreToggle->get_gameObject()->set_name("TransparencyMenuCoreRestoreDebugToggle");
 
           BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
             passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
@@ -1726,7 +1715,6 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
-  restoreMenuCoreBeforeLevel = getModConfig().DebugRestoreMenuCoreBeforeLevel.GetValue();
   passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
   passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
   passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
