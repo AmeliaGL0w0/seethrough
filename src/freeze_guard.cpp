@@ -16,7 +16,7 @@
 extern "C" char** environ;
 
 namespace {
-constexpr int64_t kStallThresholdMs = 15000;
+constexpr int64_t kStallThresholdMs = 7000;
 constexpr useconds_t kPollIntervalUs = 250000;
 
 // Atomic-only cross-thread state. No Unity API calls on the watchdog thread.
