@@ -1646,11 +1646,11 @@ void RegisterGameplaySetupToggle() {
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.
-          static constexpr std::array<std::string_view, 3> modes = {"RGB", "HSL", "HSV"};
+          static std::array<std::string_view, 3> modes = {"RGB", "HSL", "HSV"};
           auto modeIndex = std::clamp(static_cast<int>(colorSettings.mode), 0, 2);
           auto modeDropdown = BSML::Lite::CreateDropdown(
               settingsParent, "Color Mode", modes[modeIndex],
-              std::span<std::string_view const>(modes), [](StringW selected) {
+              std::span<std::string_view>(modes), [](StringW selected) {
                 const std::string name = static_cast<std::string>(selected);
                 if (name == "RGB") colorSettings.mode = SeeThroughColor::Mode::RGB;
                 else if (name == "HSL") colorSettings.mode = SeeThroughColor::Mode::HSL;
