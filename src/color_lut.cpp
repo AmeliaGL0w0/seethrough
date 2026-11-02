@@ -4,6 +4,7 @@
 #include "GlobalNamespace/OVROverlay.hpp"
 #include "UnityEngine/Color.hpp"
 #include "beatsaber-hook/shared/types.hpp"
+#include "beatsaber-hook/shared/safeptr.hpp"
 
 #include <android/log.h>
 #include <algorithm>
