@@ -20,7 +20,7 @@ int lutUpdates = 0;
 int appliedOverlayId = -1;
 // GC-rooted across scene transitions. The Unity OVR layer also holds this
 // object while the LUT style is active.
-SafePtr<::GlobalNamespace::OVRPassthroughColorLut> colorLut;
+safe_ptr<::GlobalNamespace::OVRPassthroughColorLut*> colorLut;
 
 float Clamp01(float v) { return std::clamp(v, 0.0f, 1.0f); }
 float WrapHue(float h) {
