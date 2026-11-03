@@ -117,6 +117,7 @@ int beatLineSuppressionLogBudget = 4;
 bool bsmlRegistered = false;
 int sceneRefreshPasses = 0;
 int tutorialCleanupLogBudget = 4;
+int tutorialDiagnosticBudget = 8;
 bool passthroughUnsupportedLogged = false;
 bool passthroughInitRequestedLogged = false;
 bool passthroughPendingLogged = false;
@@ -841,6 +842,19 @@ void HideGridCubeVisuals() {
 // hierarchy objects or every GameObject named Environment globally.
 void ApplyEnvironmentAndHudLayout() {
   auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
+    int namedEnvironment = 0, namedFloor = 0, namedTutorial = 0;
+    for (auto tr : transforms) {
+      if (!tr) continue;
+      const auto name = ObjectName(tr);
+      if (name == "Environment") ++namedEnvironment;
+      if (name == "Floor") ++namedFloor;
+      if (name == "TutorialEnvironment") ++namedTutorial;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TUTORIAL_DIAG scan transforms=%zu environmentRoots=%d floorObjects=%d tutorialRoots=%d",
+                        transforms.size(), namedEnvironment, namedFloor, namedTutorial);
+  }
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
   for (auto candidate : transforms) {
     if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
@@ -1384,11 +1398,22 @@ bool EnsurePassthroughLayer() {
 }
 
 void ApplyEffectIfNeeded() {
+  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
+    --tutorialDiagnosticBudget;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TUTORIAL_DIAG apply_effect inLevel=%d inMenu=%d gameplaySetting=%d menuSetting=%d policyActive=%d policyAllowed=%d effect=%d delay=%d overlay=%d",
+                        inLevel, inMainMenu, gameplayPassthroughEnabled, menuPassthroughEnabled,
+                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough(),
+                        EffectShouldRun(), environmentCleanupDelayFrames, passthroughLayer ? 1 : 0);
+  }
   if (!EffectShouldRun()) {
     return;
   }
 
   if (!EnsurePassthroughLayer()) {
+    if (gridEnvironmentName == "TutorialEnvironment")
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "TUTORIAL_DIAG blocked_waiting_for_passthrough_layer");
     return;
   }
 
@@ -1450,6 +1475,12 @@ void EnterLevel(char const* source) {
   }
   ++gameplaySessionId;
   tutorialCleanupLogBudget = 4;
+  tutorialDiagnosticBudget = 8;
+  if (gridEnvironmentName == "TutorialEnvironment")
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TUTORIAL_DIAG enter_level source=%s gameplaySetting=%d policyActive=%d policyAllowed=%d menu=%d",
+                        source, gameplayPassthroughEnabled,
+                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough(), inMainMenu);
   songFinishPending = false;
   songFinishOverlayTicks = 0;
   ClearGridCubeRendererReferences("EnterLevel");
@@ -2031,9 +2062,15 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
   auto sceneSetup = self->_sceneSetupData;
   gridEnvironmentName = sceneSetup ? ToStdString(sceneSetup->environmentSerializedName) : "";
   gridEnvironmentActive = gridEnvironmentName == "GridEnvironment";
+  if (gridEnvironmentName == "TutorialEnvironment") tutorialDiagnosticBudget = 8;
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "GRID_ENV detected scene=%s grid=%d inLevel=%d",
                       gridEnvironmentName.c_str(), gridEnvironmentActive, inLevel);
+  if (gridEnvironmentName == "TutorialEnvironment")
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TUTORIAL_DIAG scene_setup inLevel=%d inMenu=%d gameplaySetting=%d policyActive=%d policyAllowed=%d",
+                        inLevel, inMainMenu, gameplayPassthroughEnabled,
+                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough());
   EnvironmentSceneSetup_InstallBindings(self);
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
