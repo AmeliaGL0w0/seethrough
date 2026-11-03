@@ -1,5 +1,8 @@
 #include "main.hpp"
 #include "freeze_guard.hpp"
+#include "map_policy.hpp"
+#include "playlist_whitelist.hpp"
+#include "color_lut.hpp"
 
 #include "bsml/shared/BSML.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
@@ -9,7 +12,11 @@
 #include "custom-types/shared/register.hpp"
 #include "UnityEngine/MonoBehaviour.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
+#include "GlobalNamespace/EnvironmentSceneSetupData.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
+#include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
+#include "songcore/shared/SongLoader/CustomBeatmapLevel.hpp"
+#include "bsml/shared/BSML-Lite/Creation/Misc.hpp"
 #include "GlobalNamespace/MainMenuViewController.hpp"
 #include "GlobalNamespace/OVRCameraRig.hpp"
 #include "GlobalNamespace/OVRManager.hpp"
@@ -18,7 +25,13 @@
 #include "GlobalNamespace/OVRPlugin.hpp"
 #include "GlobalNamespace/OVRPose.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
+#include "GlobalNamespace/TutorialController.hpp"
 #include "GlobalNamespace/TrackLaneRing.hpp"
+#include "GlobalNamespace/TubeBloomPrePassLightWithId.hpp"
+#include "GlobalNamespace/TubeBloomPrePassLight.hpp"
+#include "GlobalNamespace/BeatmapCharacteristic.hpp"
+#include "GlobalNamespace/BeatLine.hpp"
+#include "GlobalNamespace/TubeBloomPrePassLight.hpp"
 #include "scotland2/shared/modloader.h"
 #include "UnityEngine/Camera.hpp"
 #include "UnityEngine/CameraClearFlags.hpp"
@@ -29,6 +42,9 @@
 #include "UnityEngine/Object.hpp"
 #include "UnityEngine/Renderer.hpp"
 #include "UnityEngine/Transform.hpp"
+#include "UnityEngine/UI/LayoutElement.hpp"
+#include "UnityEngine/RectTransform.hpp"
+#include "TMPro/TextAlignmentOptions.hpp"
 #include "UnityEngine/Vector3.hpp"
 
 #include <android/log.h>
@@ -38,6 +54,7 @@
 #include <chrono>
 #include <string>
 #include <string_view>
+#include <span>
 #include <vector>
 
 // A small persistent Unity component retries underlay creation/submission in
@@ -54,15 +71,11 @@ static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 namespace {
 constexpr std::string_view kGameplayEnabledConfigKey = "enabled";
 constexpr std::string_view kMenuEnabledConfigKey = "menu_enabled";
-constexpr std::string_view kOpacityConfigKey = "opacity";
 constexpr std::string_view kBrightnessConfigKey = "brightness";
 constexpr std::string_view kContrastConfigKey = "contrast";
-constexpr std::string_view kSaturationConfigKey = "saturation";
 constexpr std::string_view kPassthroughObjectName = "TransparencyPassthroughLayer";
-constexpr float kDefaultPassthroughOpacity = 0.30f;
-constexpr float kDefaultPassthroughBrightness = -0.20f;
-constexpr float kDefaultPassthroughContrast = 0.45f;
-constexpr float kDefaultPassthroughSaturation = -0.50f;
+constexpr float kDefaultPassthroughBrightness = 0.0f;
+constexpr float kDefaultPassthroughContrast = 0.0f;
 
 struct CameraState {
   ::UnityW<::UnityEngine::Camera> camera;
@@ -74,8 +87,38 @@ bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
 bool inLevel = false;
 bool inMainMenu = false;
+// Alpha.4: song-finished is NOT scene teardown. Keep the passthrough
+// underlay and cleaned environment intact until OnDestroy/menu recovery.
+bool songFinishPending = false;
+std::chrono::steady_clock::time_point songFinishStartedAt{};
+int songFinishOverlayTicks = 0;
+// Based exclusively on the *launched* BeatmapKey, never on the selected song
+// or the environment name. Only 90/360 degree modes have their BeatLine
+// visuals suppressed; the BeatLineManager (including HUD rotation) stays live.
+// GridEnvironment alpha.3 lifecycle. The scene ID comes from actual
+// EnvironmentSceneSetupData, not a guessed level ID or an object name.
+bool gridEnvironmentActive = false;
+std::string gridEnvironmentName;
+int gridCubeScanBudget = 0;
+int gridCubeScanNumber = 0;
+int gridCubeLogBudget = 0;
+int gridCubeEnableSuppressed = 0;
+int gridCubeGroupsLeft = 0, gridCubeGroupsRight = 0, gridCubeGroupsFront = 0;
+struct GridCubeRendererState {
+  ::UnityW<::UnityEngine::Renderer> renderer;
+  bool originallyEnabled;
+};
+std::vector<GridCubeRendererState> gridCubeRenderers;
+bool restoringGridCubeRenderers = false;
+
+bool rotationalBeatmapActive = false;
+int rotationalCharacteristic = -1;
+int beatLineSuppressedUpdates = 0;
+int beatLineSuppressionLogBudget = 4;
 bool bsmlRegistered = false;
 int sceneRefreshPasses = 0;
+int tutorialCleanupLogBudget = 4;
+int tutorialDiagnosticBudget = 8;
 bool passthroughUnsupportedLogged = false;
 bool passthroughInitRequestedLogged = false;
 bool passthroughPendingLogged = false;
@@ -96,11 +139,23 @@ int overlaySubmitHookLogsRemaining = 24;
 int directOverlaySubmitFrameIndex = 0;
 int directOverlaySubmitLogsRemaining = 60;
 bool passthroughStyleLogged = false;
-bool passthroughBcsStyleFailedLogged = false;
-float passthroughOpacity = kDefaultPassthroughOpacity;
-float passthroughBrightness = kDefaultPassthroughBrightness;
-float passthroughContrast = kDefaultPassthroughContrast;
-float passthroughSaturation = kDefaultPassthroughSaturation;
+SeeThroughColor::Settings colorSettings{};
+// BSML's scrollable settings container lays out direct children correctly.
+ // Nested VerticalLayoutGroups did not reserve height and made all sliders overlap.
+ // Keep the individual slider GameObjects as direct rows; only toggle their visibility.
+std::array<::UnityW<::UnityEngine::GameObject>, 3> rgbModeRows{};
+std::array<::UnityW<::UnityEngine::GameObject>, 3> hslModeRows{};
+std::array<::UnityW<::UnityEngine::GameObject>, 3> hsvModeRows{};
+
+void RefreshModeGroups() {
+  const auto showRows = [](auto& rows, bool visible) {
+    for (auto& row : rows)
+      if (row) row->SetActive(visible);
+  };
+  showRows(rgbModeRows, colorSettings.mode == SeeThroughColor::Mode::RGB);
+  showRows(hslModeRows, colorSettings.mode == SeeThroughColor::Mode::HSL);
+  showRows(hsvModeRows, colorSettings.mode == SeeThroughColor::Mode::HSV);
+}
 
 ::UnityW<::GlobalNamespace::OVRPassthroughLayer> passthroughLayer;
 std::vector<CameraState> changedCameras;
@@ -166,37 +221,17 @@ int alternativeGameplayCleanupAttempts = 0;
 
 
 bool EffectShouldRun() {
-  return (inLevel && gameplayPassthroughEnabled) || (!inLevel && inMainMenu && menuPassthroughEnabled);
+  return (inLevel && gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough()) ||
+         (!inLevel && inMainMenu && menuPassthroughEnabled);
 }
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
 
 void ApplyPassthroughVisualStyle() {
-  if (!passthroughLayer) {
-    return;
-  }
-
-  passthroughLayer->set_textureOpacity(passthroughOpacity);
-
-  try {
-    passthroughLayer->SetBrightnessContrastSaturation(passthroughBrightness, passthroughContrast, passthroughSaturation);
-  } catch (...) {
-    if (!passthroughBcsStyleFailedLogged) {
-      passthroughBcsStyleFailedLogged = true;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency", "Passthrough BCS style threw; using opacity-only style.");
-      PaperLogger.warn("Passthrough BCS style threw; using opacity-only style.");
-    }
-  }
-
-  passthroughLayer->SetStyleDirty();
-
-  if (!passthroughStyleLogged) {
-    passthroughStyleLogged = true;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "Passthrough visual style opacity=%.2f brightness=%.2f contrast=%.2f saturation=%.2f", passthroughOpacity,
-                        passthroughBrightness, passthroughContrast, passthroughSaturation);
-    PaperLogger.info("Passthrough visual style opacity={}, brightness={}, contrast={}, saturation={}", passthroughOpacity, passthroughBrightness, passthroughContrast,
-                     passthroughSaturation);
-  }
+  if (!passthroughLayer) return;
+  // Alpha.5 uses one combined OVR passthrough LUT for RGB/HSL/HSV plus
+  // brightness and contrast. All modes render with full opacity.
+  SeeThroughColor::Apply(passthroughLayer);
 }
 
 void LogPassthroughRuntimeState(char const* context) {
@@ -441,10 +476,8 @@ bool ReadEnabledConfig() {
 
 float ReadFloatConfig(std::string_view key, float fallback, float minValue, float maxValue) {
     float value = fallback;
-    if (key == kOpacityConfigKey) value = getModConfig().Opacity.GetValue();
-    else if (key == kBrightnessConfigKey) value = getModConfig().Brightness.GetValue();
+    if (key == kBrightnessConfigKey) value = getModConfig().Brightness.GetValue();
     else if (key == kContrastConfigKey) value = getModConfig().Contrast.GetValue();
-    else if (key == kSaturationConfigKey) value = getModConfig().Saturation.GetValue();
     return std::clamp(value, minValue, maxValue);
 }
 
@@ -457,10 +490,8 @@ void WriteMenuEnabledConfig(bool value) {
 }
 
 void WriteFloatConfig(std::string_view key, float value) {
-    if (key == kOpacityConfigKey) getModConfig().Opacity.SetValue(value);
-    else if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
+    if (key == kBrightnessConfigKey) getModConfig().Brightness.SetValue(value);
     else if (key == kContrastConfigKey) getModConfig().Contrast.SetValue(value);
-    else if (key == kSaturationConfigKey) getModConfig().Saturation.SetValue(value);
 }
 
 std::string ToLower(std::string value);
@@ -651,11 +682,180 @@ void HideGameplayTrackLaneRings() {
   }
 }
 
+// Alpha.3 preserves all GridEnvironment GameObjects, animation/event/FloatFX
+// controllers. Suppress the MeshRenderers and TubeBloomPrePassLight colors.
+// Exact root names are verified against EnvInfo 0.12.8.
+//
+// Searches are bounded to three setup passes per scene load, never per-frame.
+std::string GridCubePath(::UnityEngine::Transform* item) {
+  std::string path;
+  for (int depth = 0; item && depth < 12; ++depth, item = item->get_parent()) {
+    auto name = ObjectName(item);
+    path = name + (path.empty() ? "" : "/" + path);
+  }
+  return path;
+}
+
+// EnvInfo 0.12.8: six direct children of GridEnvironment/Environment,
+// at sibling indices 25-30. Only these exact roots are suppressed.
+enum class GridCubeSide { None, Left, Right, Front };
+
+GridCubeSide GridCubeGroupSide(::UnityEngine::Transform* item) {
+  // Require a verified root's direct Environment child, rather than
+  // matching generic Cube names in unrelated player/gameplay objects.
+  for (int depth = 0; item && depth < 32; ++depth, item = item->get_parent()) {
+    auto parent = item->get_parent();
+    if (!parent || ObjectName(parent) != "Environment") continue;
+    const auto name = ObjectName(item);
+    if (name == "Cube2dLeft" || name == "Cube2dLeftTP_Variant")
+      return GridCubeSide::Left;
+    if (name == "Cube2dRight" || name == "Cube2dRightTP_Variant")
+      return GridCubeSide::Right;
+    if (name == "Cube2dFront" || name == "Cube2dFrontTP_Variant")
+      return GridCubeSide::Front;
+    return GridCubeSide::None;
+  }
+  return GridCubeSide::None;
+}
+
+bool IsTrackedGridCubeRenderer(::UnityEngine::Renderer* renderer) {
+  if (!renderer) return false;
+  for (auto& entry : gridCubeRenderers)
+    if (entry.renderer &&
+        static_cast<::UnityEngine::Renderer*>(entry.renderer) == renderer) return true;
+  return false;
+}
+
+void ClearGridCubeRendererReferences(char const* reason) {
+  // Called only after the old scene has unloaded / during replacement.
+  // Never access a Unity object that might have been destroyed by unloading.
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "GRID_CUBE reset refs reason=%s tracked=%zu blockedEnable=%d",
+                      reason, gridCubeRenderers.size(), gridCubeEnableSuppressed);
+  gridCubeRenderers.clear();
+  gridCubeScanNumber = 0;
+  gridCubeScanBudget = 3;
+  gridCubeLogBudget = 60;
+  gridCubeEnableSuppressed = 0;
+  gridCubeGroupsLeft = gridCubeGroupsRight = gridCubeGroupsFront = 0;
+}
+
+void RestoreGridCubeVisuals(bool sceneAlreadyUnloaded) {
+  if (gridCubeRenderers.empty()) return;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "GRID_CUBE restore tracked=%zu sceneUnloaded=%d blockedEnable=%d",
+                      gridCubeRenderers.size(), sceneAlreadyUnloaded, gridCubeEnableSuppressed);
+  if (!sceneAlreadyUnloaded) {
+    restoringGridCubeRenderers = true;
+    for (auto& entry : gridCubeRenderers)
+      if (entry.renderer)
+        entry.renderer->set_enabled(entry.originallyEnabled);
+    restoringGridCubeRenderers = false;
+  }
+  gridCubeRenderers.clear();
+}
+
+
+// The six roots contain gameplay/lighting controllers. Destroying them
+// prevents GridEnvironment from starting. Keep controllers alive and suppress
+// the TubeBloomPrePassLight visual payload instead.
+int SuppressGridCubeBloom() {
+  if (!inLevel || !gridEnvironmentActive || !EffectShouldRun()) return 0;
+  int suppressed = 0;
+  auto lights = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TubeBloomPrePassLightWithId*>(true);
+  for (auto light : lights) {
+    if (!light || GridCubeGroupSide(light->get_transform()) == GridCubeSide::None) continue;
+    auto bloom = light->__cordl_internal_get__tubeBloomPrePassLight();
+    if (!bloom) continue;
+    auto color = bloom->get_color();
+    if (color.a <= 0.0f) continue;
+    color.a = 0.0f;
+    bloom->set_color(color);
+    bloom->Refresh();
+    ++suppressed;
+  }
+  return suppressed;
+}
+
+void HideGridCubeVisuals() {
+  if (!inLevel || !gridEnvironmentActive || !EffectShouldRun() ||
+      gridCubeScanBudget <= 0) return;
+  --gridCubeScanBudget;
+  ++gridCubeScanNumber;
+  int bloomSuppressed = SuppressGridCubeBloom();
+  int discovered = 0, newlyTracked = 0, newlyDisabled = 0;
+
+  // Diagnostic paths for GRID-01. We log the actual scene objects rather
+  // than assuming that the variant names end in TP.
+  if (gridCubeScanNumber == 1) {
+    auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+    for (auto item : transforms) {
+      if (!item || gridCubeLogBudget <= 0) continue;
+      const auto name = ToLower(ObjectName(item));
+      if (name.find("cube") == std::string::npos) continue;
+      --gridCubeLogBudget;
+      const std::string path = GridCubePath(item);
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "GRID_CUBE_PROBE path=%s active=%d",
+                          path.c_str(), item->get_gameObject()->get_activeInHierarchy());
+    }
+  }
+
+  auto renderers = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Renderer*>(true);
+  for (auto renderer : renderers) {
+    if (!renderer) continue;
+    auto go = renderer->get_gameObject();
+    if (!go) continue;
+    auto transform = go->get_transform();
+    const auto side = GridCubeGroupSide(transform);
+    if (side == GridCubeSide::None) continue;
+    ++discovered;
+    if (IsTrackedGridCubeRenderer(renderer)) continue;
+    gridCubeRenderers.push_back({renderer, renderer->get_enabled()});
+    ++newlyTracked;
+    if (side == GridCubeSide::Left) ++gridCubeGroupsLeft;
+    if (side == GridCubeSide::Right) ++gridCubeGroupsRight;
+    if (side == GridCubeSide::Front) ++gridCubeGroupsFront;
+    if (renderer->get_enabled()) {
+      renderer->set_enabled(false);
+      ++newlyDisabled;
+    }
+    if (gridCubeLogBudget > 0) {
+      --gridCubeLogBudget;
+      const std::string path = GridCubePath(transform);
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "GRID_CUBE_VISUAL side=%d path=%s originalEnabled=%d",
+                          static_cast<int>(side), path.c_str(),
+                          gridCubeRenderers.back().originallyEnabled);
+    }
+  }
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "GRID_CUBE_SCAN pass=%d discovered=%d newlyTracked=%d newlyDisabled=%d bloomSuppressed=%d total=%zu left=%d right=%d front=%d remaining=%d",
+                      gridCubeScanNumber, discovered, newlyTracked, newlyDisabled, bloomSuppressed,
+                      gridCubeRenderers.size(), gridCubeGroupsLeft, gridCubeGroupsRight,
+                      gridCubeGroupsFront, gridCubeScanBudget);
+}
+
+// End of GridEnvironment alpha.3 renderer lifecycle.
+
 // The Environment child containing a GameHUD is the scene's actual environment
 // root in EnvInfo. This deliberately avoids manipulating unrelated gameplay
 // hierarchy objects or every GameObject named Environment globally.
 void ApplyEnvironmentAndHudLayout() {
   auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
+    int namedEnvironment = 0, namedFloor = 0, namedTutorial = 0;
+    for (auto tr : transforms) {
+      if (!tr) continue;
+      const auto name = ObjectName(tr);
+      if (name == "Environment") ++namedEnvironment;
+      if (name == "Floor") ++namedFloor;
+      if (name == "TutorialEnvironment") ++namedTutorial;
+    }
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TUTORIAL_DIAG scan transforms=%zu environmentRoots=%d floorObjects=%d tutorialRoots=%d",
+                        transforms.size(), namedEnvironment, namedFloor, namedTutorial);
+  }
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
   for (auto candidate : transforms) {
     if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
@@ -713,48 +913,66 @@ void ApplyEnvironmentAndHudLayout() {
       objectsHidden++;
     }
   }
-  // TutorialEnvironment is the exceptional vanilla environment with no
-  // GameHUD root under Environment. The uploaded Unity hierarchy identifies
-  // its distinctive direct children BackColumns and Floor. Preserve the Floor
-  // subtree intact (TrackMirror and Construction) and the usual scene/lighting
-  // infrastructure, while hiding the other decorative top-level children.
+  // Tutorial has no usual GameHUD under Environment, so the generic
+  // cleanup above never reaches its decorative branches. The previous
+  // fallback required FIVE specific direct children (including SceneSetup),
+  // making a small Quest hierarchy difference skip all tutorial scenery.
+  // Identify the scene via EnvironmentSceneSetupData instead, then confirm
+  // the distinctive Floor child. A three-marker fallback supports builds
+  // where this scene's serialized ID isn't available during the first pass.
+  const bool tutorialByScene = gridEnvironmentName == "TutorialEnvironment";
   for (auto tutorialRoot : transforms) {
     if (!tutorialRoot || ObjectName(tutorialRoot) != "Environment") continue;
-    bool hasBackColumns = false, hasFloor = false, hasSceneSetup = false;
-    bool hasBuildings = false, hasPlayersPlace = false;
+    bool hasBackColumns = false, hasFloor = false, hasPlayersPlace = false;
     ::UnityEngine::Transform* floorTransform = nullptr;
+    int childCount = 0;
     for (auto child : transforms) {
       if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
-      auto name = ObjectName(child);
+      ++childCount;
+      const auto name = ObjectName(child);
       if (name == "BackColumns") hasBackColumns = true;
       else if (name == "Floor") { hasFloor = true; floorTransform = child; }
-      else if (name == "SceneSetup") hasSceneSetup = true;
-      else if (name == "Buildings") hasBuildings = true;
       else if (name == "PlayersPlace") hasPlayersPlace = true;
     }
-    // Tighten identification so a Campaign environment sharing a few object
-    // names doesn't accidentally use Tutorial's broad decoration allowlist.
-    if (!hasBackColumns || !hasFloor || !hasSceneSetup ||
-        !hasBuildings || !hasPlayersPlace) continue;
+    const bool tutorialByHierarchy = hasFloor && hasBackColumns && hasPlayersPlace;
+    // Never touch a generic Environment root, or menu scenery, simply
+    // because it has a Floor. Require the real tutorial scene OR its uniquely
+    // matching hierarchy; in both cases the Floor must be a direct child.
+    if (!hasFloor || (!tutorialByScene && !tutorialByHierarchy)) {
+      if (tutorialByScene && tutorialCleanupLogBudget > 0) {
+        --tutorialCleanupLogBudget;
+        __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                            "TUTORIAL_CLEANUP_PROBE skipped root children=%d floor=%d backColumns=%d playersPlace=%d scene=%s",
+                            childCount, hasFloor, hasBackColumns, hasPlayersPlace,
+                            gridEnvironmentName.c_str());
+      }
+      continue;
+    }
     int tutorialHidden = 0;
-    static constexpr std::array<std::string_view, 8> tutorialKeep = {
+    int tutorialPreserved = 0;
+    static constexpr std::array<std::string_view, 9> tutorialKeep = {
         "SceneSetup", "DecoratorContext", "Floor", "LightWithIdManager",
         "FakeMirrorSettings", "BakedReflectionProbeInstaller",
-        "FakeMirrorObjectsInstaller", "SmallTrackLaneRings"};
+        "FakeMirrorObjectsInstaller", "SmallTrackLaneRings", "PlayersPlace"};
     for (auto child : transforms) {
       if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
       const auto name = ObjectName(child);
       if (std::find(tutorialKeep.begin(), tutorialKeep.end(), name) != tutorialKeep.end() ||
-          ContainsGameplayUI(child, transforms))
-        continue; // Never disable tutorial/campaign HUD-containing branches.
+          ContainsGameplayUI(child, transforms)) {
+        ++tutorialPreserved;
+        continue; // Keep HUD, tutorial interaction, mirror and game infrastructure.
+      }
       auto go = child->get_gameObject();
       if (!go || !go->get_activeSelf()) continue;
       hiddenSceneObjects.push_back(go);
       go->SetActive(false);
       ++tutorialHidden;
+      if (tutorialCleanupLogBudget > 0)
+        __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                            "TUTORIAL_CLEANUP_HIDE object=%s", name.c_str());
     }
-    // Keep the mirror (including TrackMirrorSetDepth), but no longer keep
-    // the separate visual Construction object within Floor.
+    // Floor contains tutorial TrackMirror / TrackMirrorSetDepth, which must
+    // remain alive. Hide only the separate decorative Construction visual.
     if (floorTransform) {
       for (auto floorChild : transforms) {
         if (!floorChild ||
@@ -768,12 +986,19 @@ void ApplyEnvironmentAndHudLayout() {
         }
       }
     }
-    if (tutorialHidden) {
+    if (tutorialCleanupLogBudget > 0) {
+      --tutorialCleanupLogBudget;
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "TUTORIAL_CLEANUP hidden=%d floor=mirror-only",
-                          tutorialHidden);
+                          "TUTORIAL_CLEANUP scene=%s byScene=%d byHierarchy=%d hidden=%d preserved=%d children=%d floor=mirror-only",
+                          gridEnvironmentName.c_str(), tutorialByScene,
+                          tutorialByHierarchy, tutorialHidden, tutorialPreserved, childCount);
     }
+    // Only one tutorial Environment root should ever be cleaned in a pass.
+    break;
   }
+  // Keep all FloatFX / light controller GameObjects alive. Only renderers
+  // and the laser TubeBloomPrePassLight visual outputs are suppressed.
+  HideGridCubeVisuals();
   // Component-based discovery also covers instantiated rings that are no longer
   // direct children of GameCore or do not preserve their original clone names.
   HideGameplayTrackLaneRings();
@@ -1174,11 +1399,22 @@ bool EnsurePassthroughLayer() {
 }
 
 void ApplyEffectIfNeeded() {
+  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
+    --tutorialDiagnosticBudget;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TUTORIAL_DIAG apply_effect inLevel=%d inMenu=%d gameplaySetting=%d menuSetting=%d policyActive=%d policyAllowed=%d effect=%d delay=%d overlay=%d",
+                        inLevel, inMainMenu, gameplayPassthroughEnabled, menuPassthroughEnabled,
+                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough(),
+                        EffectShouldRun(), environmentCleanupDelayFrames, passthroughLayer ? 1 : 0);
+  }
   if (!EffectShouldRun()) {
     return;
   }
 
   if (!EnsurePassthroughLayer()) {
+    if (gridEnvironmentName == "TutorialEnvironment")
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "TUTORIAL_DIAG blocked_waiting_for_passthrough_layer");
     return;
   }
 
@@ -1205,6 +1441,7 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
   if (exitTraceActive) AndroidInfo("EXIT_TRACE begin overlay disable");
   SetPassthroughVisible(false);
   if (exitTraceActive) AndroidInfo("EXIT_TRACE completed overlay disable; begin camera restore");
+  RestoreGridCubeVisuals(gameplaySceneAlreadyUnloaded);
   if (gameplaySceneAlreadyUnloaded) {
     __android_log_print(ANDROID_LOG_WARN, "Transparency",
                         "EXIT_TRACE scene already unloaded: discarding %zu gameplay objects, %zu HUD transforms and %zu camera states",
@@ -1229,6 +1466,16 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
 
 void EnsureMenuTicker();
 
+// The built-in tutorial doesn't use GameplayCoreInstaller, and therefore has
+// no launched BeatmapKey. The Environment scene name alone isn't proof of a
+// vanilla tutorial: custom maps can also select TutorialEnvironment.
+// A live TutorialController is a second, tutorial-specific runtime marker.
+bool HasVerifiedBuiltinTutorialController() {
+  if (gridEnvironmentName != "TutorialEnvironment") return false;
+  return static_cast<bool>(
+      ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::TutorialController*>(true));
+}
+
 void EnterLevel(char const* source) {
   FreezeGuard::Cancel("EnterLevel");
   if (inLevel) {
@@ -1238,6 +1485,31 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  tutorialCleanupLogBudget = 4;
+  tutorialDiagnosticBudget = 8;
+  if (gridEnvironmentName == "TutorialEnvironment")
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TUTORIAL_DIAG enter_level source=%s gameplaySetting=%d policyActive=%d policyAllowed=%d menu=%d",
+                        source, gameplayPassthroughEnabled,
+                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough(), inMainMenu);
+  songFinishPending = false;
+  songFinishOverlayTicks = 0;
+  ClearGridCubeRendererReferences("EnterLevel");
+  beatLineSuppressedUpdates = 0;
+  beatLineSuppressionLogBudget = 4;
+  if (!MapPolicy::IsGameplayPolicyActive()) {
+    // Tutorial is vanilla gameplay with no BeatmapKey. Other alternative
+    // modes stay fail-closed; don't trust a stale SongCore selection or just
+    // the (potentially reused) environment name.
+    if (HasVerifiedBuiltinTutorialController()) {
+      MapPolicy::BeginVerifiedBuiltinTutorial(gameplayPassthroughEnabled);
+    } else {
+      MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
+      if (gridEnvironmentName == "TutorialEnvironment")
+        __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                            "TUTORIAL_POLICY controller_not_ready; remain fail-closed");
+    }
+  }
   gameplayFallbackTick = 0;
   gameplayFallbackLogBudget = 24;
   pendingAlternativeGameplay = false;
@@ -1290,17 +1562,33 @@ void EnsureMenuTicker() {
   }
   menuTickerObject = gameObject;
   AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
+  // A single asynchronous .bplist download, even if the menu gets reopened.
+  // Keep the whitelist policy active without the alpha.1 diagnostic UI label.
+  PlaylistWhitelist::StartOnce(nullptr);
 }
 
 void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "EXIT_TRACE requested source=%s session=%d inLevel=%d",
                       source, gameplaySessionId, inLevel);
-  // SongDidFinish and OnDestroy can both fire in one session; never repeat
-  // OVR disable or GameObject restoration in the second callback.
+  // Deactivate only on actual teardown (OnDestroy or verified menu recovery).
+  // HandleSongDidFinish no longer calls ExitLevel, so passthrough remains
+  // available during the score/results transition.
   if (!inLevel) {
     AndroidInfo("EXIT_TRACE skipped duplicate exit");
     return;
+  }
+  if (songFinishPending) {
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - songFinishStartedAt).count();
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LEVEL_FINISH teardown source=%s session=%d elapsedMs=%lld overlayTicks=%d sceneAlreadyUnloaded=%d",
+                        source, gameplaySessionId, static_cast<long long>(elapsedMs),
+                        songFinishOverlayTicks, gameplaySceneAlreadyUnloaded);
+  } else {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LEVEL_FINISH exit_without_finish source=%s session=%d sceneAlreadyUnloaded=%d",
+                        source, gameplaySessionId, gameplaySceneAlreadyUnloaded);
   }
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "EXIT_TRACE cleanup begin source=%s session=%d sceneObjects=%zu menuObjects=%zu cameras=%zu hud=%zu",
@@ -1311,6 +1599,16 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   exitTraceActive = false;
   inLevel = false;
   inMainMenu = false;
+  songFinishPending = false;
+  songFinishOverlayTicks = 0;
+  gridEnvironmentActive = false;
+  gridEnvironmentName.clear();
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "BEAT_LINE gameplay exit session=%d characteristic=%d suppressedUpdates=%d",
+                      gameplaySessionId, rotationalCharacteristic, beatLineSuppressedUpdates);
+  rotationalBeatmapActive = false;
+  rotationalCharacteristic = -1;
+  MapPolicy::EndGameplay();
   pendingAlternativeGameplay = false;
   pendingAlternativeMenuAbsentSamples = 0;
   gameplaySawMenuDisappear = false;
@@ -1380,72 +1678,197 @@ void RegisterGameplaySetupToggle() {
 
           auto container = BSML::Lite::CreateScrollableSettingsContainer(parent->get_transform());
           auto settingsParent = container ? container->get_transform() : parent->get_transform();
+          // Retain the existing Mods tab and rebuild its contents with a clean
+          // separation between passthrough policy and camera customization.
 
-          auto applySliderChange = []() {
-            passthroughStyleLogged = false;
-            if (EffectShouldRun()) {
-              sceneRefreshPasses = 12;
-              ApplyEffectIfNeeded();
+          auto gameplayToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Gameplay Passthrough", gameplayPassthroughEnabled, [](bool value) {
+                RecoverStaleGameplayMenu("GameplayToggleRecovery");
+                gameplayPassthroughEnabled = value;
+                WriteGameplayEnabledConfig(value);
+                if (inLevel) RefreshSettingEffect();
+              });
+          if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("SeeThroughGameplayToggle");
+
+          auto menuToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
+                RecoverStaleGameplayMenu("MenuToggleRecovery");
+                menuPassthroughEnabled = value;
+                WriteMenuEnabledConfig(value);
+                if (!inLevel) {
+                  EnsureMenuTicker();
+                  if (value) {
+                    menuHierarchyDumped = false;
+                    menuOverlayRetryFrames = 0;
+                    menuOverlayRetryCycles = 0;
+                    directOverlayCreateAttemptsRemaining = 24;
+                    if (IsActualMenuSceneLoaded()) EnterMenu();
+                  } else {
+                    RefreshSettingEffect();
+                  }
+                }
+              });
+          if (menuToggle) menuToggle->get_gameObject()->set_name("SeeThroughMenuToggle");
+
+          // Quest BSML's ScrollViewContentContainer has childControlHeight=false.
+          // LayoutElement preferredHeight ALONE is ignored there: the scroll
+          // group's child height is taken from RectTransform.sizeDelta.y.
+          // Set both explicitly so the gaps are visible on the headset.
+          auto addSpacer = [settingsParent](float height) {
+            auto blank = BSML::Lite::CreateText(settingsParent, " ");
+            if (!blank) return;
+            blank->set_fontSize(1.0f);
+            auto rect = blank->get_rectTransform();
+            if (rect) rect->set_sizeDelta({0.0f, height});
+            auto go = blank->get_gameObject();
+            auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
+            if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
+            if (layout) {
+              layout->set_minHeight(height);
+              layout->set_preferredHeight(height);
+              layout->set_flexibleHeight(0.0f);
             }
           };
+          addSpacer(9.0f);
 
-          auto gameplayToggle = BSML::Lite::CreateToggle(settingsParent, "Gameplay Passthrough", gameplayPassthroughEnabled, [](bool value) {
-            RecoverStaleGameplayMenu("GameplayToggleRecovery");
-            gameplayPassthroughEnabled = value;
-            WriteGameplayEnabledConfig(value);
-            if (inLevel) RefreshSettingEffect();
-          });
-          if (gameplayToggle) gameplayToggle->get_gameObject()->set_name("TransparencyGameplayToggle");
+          auto mapOverrideToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Allow Passthrough on Modded Maps",
+              getModConfig().AllowProtectedMaps.GetValue(), [](bool value) {
+                getModConfig().AllowProtectedMaps.SetValue(value);
+                MapPolicy::SetOverride(value);
+              });
+          if (mapOverrideToggle) {
+            mapOverrideToggle->get_gameObject()->set_name("SeeThroughModdedMapOverrideToggle");
+            BSML::Lite::AddHoverHint(mapOverrideToggle->get_transform(),
+                "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
+          }
 
-          auto menuToggle = BSML::Lite::CreateToggle(settingsParent, "Main Menu Passthrough", menuPassthroughEnabled, [](bool value) {
-            RecoverStaleGameplayMenu("MenuToggleRecovery");
-            menuPassthroughEnabled = value;
-            WriteMenuEnabledConfig(value);
-            __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                                "MENU_TOGGLE enabled=%d inLevel=%d inMainMenu=%d",
-                                value, inLevel, inMainMenu);
-            if (!inLevel) {
-              // This is a Mods tab inside the player/solo menu, not the
-              // MainMenuViewController. Detect the *scene*, not the active UI.
-              EnsureMenuTicker();
-              if (value) {
-                menuHierarchyDumped = false;
-                menuOverlayRetryFrames = 0;
-                menuOverlayRetryCycles = 0;
-                directOverlayCreateAttemptsRemaining = 24;
-                if (IsActualMenuSceneLoaded()) {
-                  EnterMenu();
-                } // Otherwise MenuTicker will activate once it loads.
-              } else {
-                RefreshSettingEffect(); // restores all originally active objects
-              }
+          addSpacer(6.0f);
+          auto header = BSML::Lite::CreateText(settingsParent, "Passthrough customization");
+          if (header) {
+            header->set_fontSize(5.25f);
+            header->set_alignment(::TMPro::TextAlignmentOptions::Center);
+            header->set_enableWordWrapping(false);
+            // Center the heading across a full settings-row width. The
+            // real RectTransform height (not only the LayoutElement) is
+            // essential when using Quest BSML's non-controlling scroll layout.
+            auto rect = header->get_rectTransform();
+            if (rect) rect->set_sizeDelta({84.0f, 12.0f});
+            auto go = header->get_gameObject();
+            auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
+            if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
+            if (layout) {
+              layout->set_minHeight(12.0f);
+              layout->set_preferredHeight(12.0f);
+              layout->set_flexibleHeight(0.0f);
             }
-          });
-          if (menuToggle) menuToggle->get_gameObject()->set_name("TransparencyMenuToggle");
+          }
+          addSpacer(4.0f);
 
-          BSML::Lite::CreateSliderSetting(settingsParent, "Camera Opacity", 0.01f, passthroughOpacity, 0.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
-            passthroughOpacity = std::clamp(value, 0.0f, 1.0f);
-            WriteFloatConfig(kOpacityConfigKey, passthroughOpacity);
-            applySliderChange();
-          });
+          // Mode-specific groups are toggled, not regenerated. Each mode retains
+          // its saved adjustments when the dropdown switches color spaces.
+          static std::array<std::string_view, 3> modes = {"RGB", "HSL", "HSV"};
+          auto modeIndex = std::clamp(static_cast<int>(colorSettings.mode), 0, 2);
+          auto modeDropdown = BSML::Lite::CreateDropdown(
+              settingsParent, "Color Mode", modes[modeIndex],
+              std::span<std::string_view>(modes), [](StringW selected) {
+                const std::string name = static_cast<std::string>(selected);
+                if (name == "RGB") colorSettings.mode = SeeThroughColor::Mode::RGB;
+                else if (name == "HSL") colorSettings.mode = SeeThroughColor::Mode::HSL;
+                else if (name == "HSV") colorSettings.mode = SeeThroughColor::Mode::HSV;
+                getModConfig().ColorMode.SetValue(static_cast<int>(colorSettings.mode));
+                RefreshModeGroups();
+                SeeThroughColor::SetSettings(colorSettings);
+                if (EffectShouldRun()) ApplyPassthroughVisualStyle();
+              });
+          if (modeDropdown) BSML::Lite::AddHoverHint(modeDropdown->get_transform(),
+              "Choose one color mode. Each mode saves its own settings.");
 
-          BSML::Lite::CreateSliderSetting(settingsParent, "Brightness", 0.01f, passthroughBrightness, -1.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
-            passthroughBrightness = std::clamp(value, -1.0f, 1.0f);
-            WriteFloatConfig(kBrightnessConfigKey, passthroughBrightness);
-            applySliderChange();
-          });
+          auto changeColor = []() {
+            SeeThroughColor::SetSettings(colorSettings);
+            if (EffectShouldRun()) ApplyPassthroughVisualStyle();
+          };
 
-          BSML::Lite::CreateSliderSetting(settingsParent, "Contrast", 0.01f, passthroughContrast, -1.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
-            passthroughContrast = std::clamp(value, -1.0f, 1.0f);
-            WriteFloatConfig(kContrastConfigKey, passthroughContrast);
-            applySliderChange();
-          });
+          // Direct-child slider rows are measured by BSML's scroll layout.
+          // Only one color space is shown at once, without nested height
+          // calculations that previously caused labels/controls to overlap.
+          auto redSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Red", 0.01f, colorSettings.rgbRed, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.rgbRed = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().RgbRed.SetValue(colorSettings.rgbRed);
+              changeColor();
+            });
+          if (redSlider) rgbModeRows[0] = redSlider->get_gameObject();
 
-          BSML::Lite::CreateSliderSetting(settingsParent, "Saturation", 0.01f, passthroughSaturation, -1.0f, 1.0f, 0.05f, true, {0.0f, 0.0f}, [applySliderChange](float value) {
-            passthroughSaturation = std::clamp(value, -1.0f, 1.0f);
-            WriteFloatConfig(kSaturationConfigKey, passthroughSaturation);
-            applySliderChange();
-          });
+          auto greenSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Green", 0.01f, colorSettings.rgbGreen, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.rgbGreen = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().RgbGreen.SetValue(colorSettings.rgbGreen);
+              changeColor();
+            });
+          if (greenSlider) rgbModeRows[1] = greenSlider->get_gameObject();
+
+          auto blueSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Blue", 0.01f, colorSettings.rgbBlue, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.rgbBlue = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().RgbBlue.SetValue(colorSettings.rgbBlue);
+              changeColor();
+            });
+          if (blueSlider) rgbModeRows[2] = blueSlider->get_gameObject();
+
+          auto hslHueSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Hue", 1.0f, colorSettings.hslHue, -180.0f, 180.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hslHue = std::clamp(v, -180.0f, 180.0f);
+              getModConfig().HslHue.SetValue(colorSettings.hslHue);
+              changeColor();
+            });
+          if (hslHueSlider) hslModeRows[0] = hslHueSlider->get_gameObject();
+
+          auto hslSaturationSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Saturation", 0.01f, colorSettings.hslSaturation, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hslSaturation = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().HslSaturation.SetValue(colorSettings.hslSaturation);
+              changeColor();
+            });
+          if (hslSaturationSlider) hslModeRows[1] = hslSaturationSlider->get_gameObject();
+
+          auto hslLightnessSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Lightness", 0.01f, colorSettings.hslLightness, -1.0f, 1.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hslLightness = std::clamp(v, -1.0f, 1.0f);
+              getModConfig().HslLightness.SetValue(colorSettings.hslLightness);
+              changeColor();
+            });
+          if (hslLightnessSlider) hslModeRows[2] = hslLightnessSlider->get_gameObject();
+
+          auto hsvHueSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Hue", 1.0f, colorSettings.hsvHue, -180.0f, 180.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hsvHue = std::clamp(v, -180.0f, 180.0f);
+              getModConfig().HsvHue.SetValue(colorSettings.hsvHue);
+              changeColor();
+            });
+          if (hsvHueSlider) hsvModeRows[0] = hsvHueSlider->get_gameObject();
+
+          auto hsvSaturationSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Saturation", 0.01f, colorSettings.hsvSaturation, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hsvSaturation = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().HsvSaturation.SetValue(colorSettings.hsvSaturation);
+              changeColor();
+            });
+          if (hsvSaturationSlider) hsvModeRows[1] = hsvSaturationSlider->get_gameObject();
+
+          auto hsvValueSlider = BSML::Lite::CreateSliderSetting(settingsParent, "Value", 0.01f, colorSettings.hsvValue, 0.0f, 2.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+              colorSettings.hsvValue = std::clamp(v, 0.0f, 2.0f);
+              getModConfig().HsvValue.SetValue(colorSettings.hsvValue);
+              changeColor();
+            });
+          if (hsvValueSlider) hsvModeRows[2] = hsvValueSlider->get_gameObject();
+
+          RefreshModeGroups();
+
+          BSML::Lite::CreateSliderSetting(settingsParent, "Brightness", 0.01f,
+              colorSettings.brightness, -1.0f, 1.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+                colorSettings.brightness = std::clamp(v, -1.0f, 1.0f);
+                WriteFloatConfig(kBrightnessConfigKey, colorSettings.brightness);
+                changeColor();
+              });
+          BSML::Lite::CreateSliderSetting(settingsParent, "Contrast", 0.01f,
+              colorSettings.contrast, -1.0f, 1.0f, 0.05f, true, {0, 0}, [changeColor](float v) {
+                colorSettings.contrast = std::clamp(v, -1.0f, 1.0f);
+                WriteFloatConfig(kContrastConfigKey, colorSettings.contrast);
+                changeColor();
+              });
         },
         BSML::MenuType::All);
   } catch (...) {
@@ -1477,6 +1900,17 @@ void SeeThroughRuntime::MenuTicker::Update() {
         if (RecoverStaleGameplayMenu("MenuHierarchyReturned")) return;
       }
     }
+    // The standard gameplay manager can stop Update() once the song finishes,
+    // before OnDestroy. Maintain the compositor layer during this short
+    // transition without redoing expensive environment cleanup.
+    if (songFinishPending && EffectShouldRun() && passthroughLayer) {
+      SubmitOverlayLayerDirectly("LevelFinishTicker");
+      ++songFinishOverlayTicks;
+      if (songFinishOverlayTicks == 1 || songFinishOverlayTicks == 120)
+        __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                            "LEVEL_FINISH overlay heartbeat session=%d ticks=%d",
+                            gameplaySessionId, songFinishOverlayTicks);
+    }
     // Alternative gameplay managers may lack StandardLevelGameplayManager
     // updates. Maintain the underlay in a bounded fallback, not every frame.
     if (gameplayFallbackTick % 30 != 0) return;
@@ -1490,6 +1924,20 @@ void SeeThroughRuntime::MenuTicker::Update() {
                           passthroughLayer ? 1 : 0, sceneRefreshPasses);
     }
     if (!hasStandardManager && gameplayPassthroughEnabled) {
+      // The TutorialController may be instantiated after the menu departed.
+      // If the initial unknown-metadata policy blocked the tutorial, retry
+      // its narrow verification before spending the single cleanup pass.
+      if (gridEnvironmentName == "TutorialEnvironment" &&
+          !MapPolicy::AllowsPassthrough() &&
+          HasVerifiedBuiltinTutorialController()) {
+        if (MapPolicy::BeginVerifiedBuiltinTutorial(gameplayPassthroughEnabled)) {
+          alternativeGameplayCleanupPasses = 0;
+          alternativeGameplayCleanupAttempts = 0;
+          __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                              "TUTORIAL_POLICY late_verified session=%d tick=%d",
+                              gameplaySessionId, gameplayFallbackTick);
+        }
+      }
       // Calling ApplyEffectIfNeeded here every 30 frames repeatedly scans all
       // Transforms and ring components, causing severe Campaign stutters.
       // Keep XR submission independent; run one delayed full cleanup per
@@ -1613,6 +2061,28 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
                       "LIFECYCLE GameplayCoreInstaller begin inLevel=%d", inLevel);
   GameplayCoreInstaller_InstallBindings(self);
   AndroidInfo("LIFECYCLE GameplayCoreInstaller original complete");
+  // Compare the *launched* beatmapKey against SongCore's selected difficulty.
+  // If the metadata is stale or missing for a custom level, fail closed.
+  auto sceneData = self->_sceneSetupData;
+  // Exact Beat Saber 1.45.3 characteristic values: 4 = 360Degree,
+  // 5 = 90Degree. Other characteristics (including Standard) are untouched.
+  rotationalBeatmapActive = false;
+  rotationalCharacteristic = -1;
+  if (sceneData && sceneData->beatmapLevel) {
+    rotationalCharacteristic = static_cast<int>(sceneData->beatmapKey.characteristic);
+    rotationalBeatmapActive =
+        sceneData->beatmapKey.characteristic == ::GlobalNamespace::BeatmapCharacteristic::Degree90 ||
+        sceneData->beatmapKey.characteristic == ::GlobalNamespace::BeatmapCharacteristic::Degree360;
+    const bool isCustom = static_cast<bool>(
+        i2c::try_cast<SongCore::SongLoader::CustomBeatmapLevel*>(sceneData->beatmapLevel));
+    MapPolicy::BeginGameplay(sceneData->beatmapKey, isCustom, gameplayPassthroughEnabled);
+  } else {
+    MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
+  }
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "BEAT_LINE launched characteristic=%d rotational=%d passthroughAllowed=%d",
+                      rotationalCharacteristic, rotationalBeatmapActive,
+                      gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough());
   EnterLevel("GameplayCoreInstaller");
 }
 
@@ -1620,6 +2090,20 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup begin inLevel=%d inMenu=%d",
                       inLevel, inMainMenu);
+  // Data is supplied by the game's actual EnvironmentSceneSetup installer.
+  // This gates visual changes to GridEnvironment, not arbitrary "Cube" names.
+  auto sceneSetup = self->_sceneSetupData;
+  gridEnvironmentName = sceneSetup ? ToStdString(sceneSetup->environmentSerializedName) : "";
+  gridEnvironmentActive = gridEnvironmentName == "GridEnvironment";
+  if (gridEnvironmentName == "TutorialEnvironment") tutorialDiagnosticBudget = 8;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "GRID_ENV detected scene=%s grid=%d inLevel=%d",
+                      gridEnvironmentName.c_str(), gridEnvironmentActive, inLevel);
+  if (gridEnvironmentName == "TutorialEnvironment")
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "TUTORIAL_DIAG scene_setup inLevel=%d inMenu=%d gameplaySetting=%d policyActive=%d policyAllowed=%d",
+                        inLevel, inMainMenu, gameplayPassthroughEnabled,
+                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough());
   EnvironmentSceneSetup_InstallBindings(self);
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
@@ -1649,6 +2133,7 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
     changedCameras.clear();
+    ClearGridCubeRendererReferences("EnvironmentSceneSetup replaced scene");
     alternativeGameplayCleanupPasses = 0;
     alternativeGameplayCleanupAttempts = 0;
     gameplayFallbackTick = 0;
@@ -1656,6 +2141,59 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     environmentCleanupDelayFrames = 3;
     sceneRefreshPasses = 12;
     ApplyEffectIfNeeded();
+  }
+}
+
+// Grid laser colors are updated by light events (not Renderer.enabled).
+// Intercept only the six EnvInfo cube sets, preserving the event callback and
+// underlying TubeBloomPrePassLightWithId controller lifecycle.
+MAKE_HOOK_MATCH(GridCube_ColorWasSet, &::GlobalNamespace::TubeBloomPrePassLightWithId::ColorWasSet,
+                void, ::GlobalNamespace::TubeBloomPrePassLightWithId* self, ::UnityEngine::Color color) {
+  if (self && inLevel && gridEnvironmentActive && EffectShouldRun() &&
+      GridCubeGroupSide(self->get_transform()) != GridCubeSide::None) {
+    color.a = 0.0f;
+  }
+  GridCube_ColorWasSet(self, color);
+}
+
+// FloatFX may re-enable a renderer when a motion variant activates.
+// Keep its output suppressed without disabling the animation controller
+// or searching the full hierarchy again. Cheap pointer check on set_enabled.
+MAKE_HOOK_MATCH(GridCube_Renderer_set_enabled, &::UnityEngine::Renderer::set_enabled,
+                void, ::UnityEngine::Renderer* self, bool enabled) {
+  if (enabled && !restoringGridCubeRenderers && gridEnvironmentActive &&
+      inLevel && EffectShouldRun() && IsTrackedGridCubeRenderer(self)) {
+    enabled = false;
+    ++gridCubeEnableSuppressed;
+    if (gridCubeEnableSuppressed <= 8)
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "GRID_CUBE_BLOCK_REENABLE session=%d count=%d",
+                          gameplaySessionId, gridCubeEnableSuppressed);
+  }
+  GridCube_Renderer_set_enabled(self, enabled);
+}
+
+// BeatLineManager uses BeatLine rotation data for the flying HUD in 90/360
+// maps. Do not disable the manager or the pooled BeatLine GameObject: both
+// would interfere with note callbacks, rotation tracking and pool cleanup.
+// Hide ONLY the TubeBloomPrePassLight output after each vanilla update.
+// Vanilla Init/ManualUpdate still maintain all beat-line timings and pooling.
+// On passthrough OFF, the original update restores its original color.
+MAKE_HOOK_MATCH(BeatLine_ManualUpdate, &::GlobalNamespace::BeatLine::ManualUpdate,
+                void, ::GlobalNamespace::BeatLine* self, float songTime) {
+  BeatLine_ManualUpdate(self, songTime);
+  if (!self || !rotationalBeatmapActive || !EffectShouldRun()) return;
+  auto bloomLight = self->_tubeBloomPrePassLight;
+  if (!bloomLight) return;
+  auto color = bloomLight->get_color();
+  if (color.a <= 0.0f) return;
+  color.a = 0.0f;
+  bloomLight->set_color(color);
+  ++beatLineSuppressedUpdates;
+  if (beatLineSuppressionLogBudget-- > 0) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "BEAT_LINE suppressed visual characteristic=%d session=%d count=%d",
+                        rotationalCharacteristic, gameplaySessionId, beatLineSuppressedUpdates);
   }
 }
 
@@ -1681,22 +2219,44 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
     if ((ringScanTick % 30) == 0) HideGameplayTrackLaneRings();
   }
 
-  SubmitOverlayLayerDirectly("StandardLevelGameplayManager_Update");
+  SubmitOverlayLayerDirectly(songFinishPending ? "LevelFinishStandardUpdate" :
+                                               "StandardLevelGameplayManager_Update");
 }
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_HandleSongDidFinish, &::GlobalNamespace::StandardLevelGameplayManager::HandleSongDidFinish, void,
                 ::GlobalNamespace::StandardLevelGameplayManager* self) {
-  AndroidInfo("EXIT_TRACE HandleSongDidFinish BEFORE cleanup");
-  ExitLevel("HandleSongDidFinish");
-  AndroidInfo("EXIT_TRACE HandleSongDidFinish BEFORE original");
+  // A completed song may leave gameplay rendered while the finish animation
+  // and results transition run. Do NOT restore scenery, disable OVR, or end
+  // MapPolicy before the game's original finish handler (which may submit scores).
+  if (inLevel && !songFinishPending) {
+    songFinishPending = true;
+    songFinishStartedAt = std::chrono::steady_clock::now();
+    songFinishOverlayTicks = 0;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LEVEL_FINISH signaled session=%d passthrough=%d; defer cleanup until OnDestroy",
+                        gameplaySessionId, EffectShouldRun());
+  } else {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "LEVEL_FINISH duplicate_or_outside_level session=%d inLevel=%d pending=%d",
+                        gameplaySessionId, inLevel, songFinishPending);
+  }
   StandardLevelGameplayManager_HandleSongDidFinish(self);
-  AndroidInfo("EXIT_TRACE HandleSongDidFinish AFTER original");
+  // Preserve the underlay through the finish callback; the ticker continues
+  // submission if StandardLevelGameplayManager.Update stops.
+  if (inLevel && EffectShouldRun())
+    SubmitOverlayLayerDirectly("LevelFinishCallback");
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LEVEL_FINISH callback returned session=%d inLevel=%d pending=%d",
+                      gameplaySessionId, inLevel, songFinishPending);
 }
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy, &::GlobalNamespace::StandardLevelGameplayManager::OnDestroy, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   AndroidInfo("EXIT_TRACE OnDestroy BEFORE cleanup");
-  // SongDidFinish may run long before the scene transition. Arm when the
-  // gameplay manager is actually being destroyed.
+  // OnDestroy is the first normal teardown opportunity, not song finish.
+  // Preserve the existing freeze guard and restoration sequence.
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LEVEL_FINISH OnDestroy session=%d hadFinish=%d",
+                      gameplaySessionId, songFinishPending);
   FreezeGuard::Arm(gameplaySessionId);
   ExitLevel("OnDestroy");
   AndroidInfo("EXIT_TRACE OnDestroy BEFORE original");
@@ -1715,10 +2275,20 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
-  passthroughOpacity = ReadFloatConfig(kOpacityConfigKey, kDefaultPassthroughOpacity, 0.0f, 1.0f);
-  passthroughBrightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
-  passthroughContrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
-  passthroughSaturation = ReadFloatConfig(kSaturationConfigKey, kDefaultPassthroughSaturation, -1.0f, 1.0f);
+  colorSettings.mode = static_cast<SeeThroughColor::Mode>(
+      std::clamp(getModConfig().ColorMode.GetValue(), 0, 2));
+  colorSettings.rgbRed = std::clamp(getModConfig().RgbRed.GetValue(), 0.0f, 2.0f);
+  colorSettings.rgbGreen = std::clamp(getModConfig().RgbGreen.GetValue(), 0.0f, 2.0f);
+  colorSettings.rgbBlue = std::clamp(getModConfig().RgbBlue.GetValue(), 0.0f, 2.0f);
+  colorSettings.hslHue = std::clamp(getModConfig().HslHue.GetValue(), -180.0f, 180.0f);
+  colorSettings.hslSaturation = std::clamp(getModConfig().HslSaturation.GetValue(), 0.0f, 2.0f);
+  colorSettings.hslLightness = std::clamp(getModConfig().HslLightness.GetValue(), -1.0f, 1.0f);
+  colorSettings.hsvHue = std::clamp(getModConfig().HsvHue.GetValue(), -180.0f, 180.0f);
+  colorSettings.hsvSaturation = std::clamp(getModConfig().HsvSaturation.GetValue(), 0.0f, 2.0f);
+  colorSettings.hsvValue = std::clamp(getModConfig().HsvValue.GetValue(), 0.0f, 2.0f);
+  colorSettings.brightness = ReadFloatConfig(kBrightnessConfigKey, kDefaultPassthroughBrightness, -1.0f, 1.0f);
+  colorSettings.contrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
+  SeeThroughColor::SetSettings(colorSettings);
 
   // File logging
   Paper::Logger::RegisterFileContextId(PaperLogger.tag);
@@ -1730,6 +2300,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
 MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("late_load entered");
   FreezeGuard::SetEnabled(true); // Freeze recovery is always enabled. No user toggle.
+  MapPolicy::Initialize(getModConfig().AllowProtectedMaps.GetValue(), nullptr);
   i2c::functions::initialize();
   custom_types::Register::AutoRegister();
 
@@ -1738,6 +2309,9 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   INSTALL_HOOK(PaperLogger, MainMenuViewController_DidActivate);
   INSTALL_HOOK(PaperLogger, GameplayCoreInstaller_InstallBindings);
   INSTALL_HOOK(PaperLogger, EnvironmentSceneSetup_InstallBindings);
+  INSTALL_HOOK(PaperLogger, GridCube_Renderer_set_enabled);
+  INSTALL_HOOK(PaperLogger, GridCube_ColorWasSet);
+  INSTALL_HOOK(PaperLogger, BeatLine_ManualUpdate);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_Update);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_HandleSongDidFinish);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_OnDestroy);

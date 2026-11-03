@@ -5,7 +5,7 @@
   "id": "transparency",
   "modloader": "Scotland2",
   "author": "LazyCoder744",
-  "version": "0.3.0-alpha.7",
+  "version": "0.4.0-rc.3",
   "packageId": "com.beatgames.beatsaber",
   "packageVersion": "1.45.3_30054",
   "description": "Passthrough environments for Beat Saber gameplay and menus. Based on Transparency by LazyCoder744.",
@@ -34,6 +34,21 @@
       "version": "^10.0.0",
       "id": "tinyxml2",
       "downloadIfMissing": "https://github.com/MillzyDev/NDK-tinyxml2/releases/download/v10.0.0/tinyxml2.qmod"
+    },
+    {
+      "id": "songcore",
+      "version": "^1.3.5",
+      "downloadIfMissing": "https://github.com/raineaeternal/Quest-SongCore/releases/download/v1.3.5/SongCore.qmod"
+    },
+    {
+      "id": "metacore-bs",
+      "version": "^1.0.2",
+      "downloadIfMissing": "https://github.com/Metalit/MetaCoreBS/releases/download/v1.0.2/MetaCoreBS.qmod"
+    },
+    {
+      "id": "metacore",
+      "version": "^2.0.6",
+      "downloadIfMissing": "https://github.com/Metalit/MetaCore/releases/download/v2.0.6/MetaCore.qmod"
     }
   ],
   "modFiles": [

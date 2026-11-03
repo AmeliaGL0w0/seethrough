@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# Cancel obsolete builds on the same branch/PR when a newer commit arrives.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -38,7 +43,15 @@ jobs:
           deps = {d['id']: d['versionRange'] for d in qpm['dependencies']}
           assert mod['packageVersion'] == '1.45.3_30054'
           assert deps['bs-cordl'].startswith('^4503.')
-          print('Target and codegen version verified')
+          expected_version = qpm['info']['version']
+          import re
+          assert re.fullmatch(r'0\.4\.0-(?:alpha|rc)\.[0-9]+', expected_version), expected_version
+          if 'rc' in expected_version:
+              assert expected_version == '0.4.0-rc.3', expected_version
+          assert mod['version'] == expected_version, (mod['version'], expected_version)
+          template = json.load(open('mod.template.json'))
+          assert template['version'] == '${version}', template['version']
+          print('Target, codegen and package version verified')
           PYCODE
           command -v qpm
           command -v pwsh
@@ -63,7 +76,9 @@ jobs:
           m = json.load(open('mod.json'))
           assert m['packageVersion'] == '1.45.3_30054', m['packageVersion']
           assert m['id'] == 'transparency'
-          print('QMOD manifest validated')
+          qpm = json.load(open('qpm.json'))
+          assert m['version'] == qpm['info']['version'], (m['version'], qpm['info']['version'])
+          print('QMOD manifest version validated:', m['version'])
           PYCODE
 
       - name: Package QMOD
