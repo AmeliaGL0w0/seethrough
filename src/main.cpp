@@ -116,6 +116,7 @@ int beatLineSuppressedUpdates = 0;
 int beatLineSuppressionLogBudget = 4;
 bool bsmlRegistered = false;
 int sceneRefreshPasses = 0;
+int tutorialCleanupLogBudget = 4;
 bool passthroughUnsupportedLogged = false;
 bool passthroughInitRequestedLogged = false;
 bool passthroughPendingLogged = false;
@@ -897,48 +898,66 @@ void ApplyEnvironmentAndHudLayout() {
       objectsHidden++;
     }
   }
-  // TutorialEnvironment is the exceptional vanilla environment with no
-  // GameHUD root under Environment. The uploaded Unity hierarchy identifies
-  // its distinctive direct children BackColumns and Floor. Preserve the Floor
-  // subtree intact (TrackMirror and Construction) and the usual scene/lighting
-  // infrastructure, while hiding the other decorative top-level children.
+  // Tutorial has no usual GameHUD under Environment, so the generic
+  // cleanup above never reaches its decorative branches. The previous
+  // fallback required FIVE specific direct children (including SceneSetup),
+  // making a small Quest hierarchy difference skip all tutorial scenery.
+  // Identify the scene via EnvironmentSceneSetupData instead, then confirm
+  // the distinctive Floor child. A three-marker fallback supports builds
+  // where this scene's serialized ID isn't available during the first pass.
+  const bool tutorialByScene = gridEnvironmentName == "TutorialEnvironment";
   for (auto tutorialRoot : transforms) {
     if (!tutorialRoot || ObjectName(tutorialRoot) != "Environment") continue;
-    bool hasBackColumns = false, hasFloor = false, hasSceneSetup = false;
-    bool hasBuildings = false, hasPlayersPlace = false;
+    bool hasBackColumns = false, hasFloor = false, hasPlayersPlace = false;
     ::UnityEngine::Transform* floorTransform = nullptr;
+    int childCount = 0;
     for (auto child : transforms) {
       if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
-      auto name = ObjectName(child);
+      ++childCount;
+      const auto name = ObjectName(child);
       if (name == "BackColumns") hasBackColumns = true;
       else if (name == "Floor") { hasFloor = true; floorTransform = child; }
-      else if (name == "SceneSetup") hasSceneSetup = true;
-      else if (name == "Buildings") hasBuildings = true;
       else if (name == "PlayersPlace") hasPlayersPlace = true;
     }
-    // Tighten identification so a Campaign environment sharing a few object
-    // names doesn't accidentally use Tutorial's broad decoration allowlist.
-    if (!hasBackColumns || !hasFloor || !hasSceneSetup ||
-        !hasBuildings || !hasPlayersPlace) continue;
+    const bool tutorialByHierarchy = hasFloor && hasBackColumns && hasPlayersPlace;
+    // Never touch a generic Environment root, or menu scenery, simply
+    // because it has a Floor. Require the real tutorial scene OR its uniquely
+    // matching hierarchy; in both cases the Floor must be a direct child.
+    if (!hasFloor || (!tutorialByScene && !tutorialByHierarchy)) {
+      if (tutorialByScene && tutorialCleanupLogBudget > 0) {
+        --tutorialCleanupLogBudget;
+        __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                            "TUTORIAL_CLEANUP_PROBE skipped root children=%d floor=%d backColumns=%d playersPlace=%d scene=%s",
+                            childCount, hasFloor, hasBackColumns, hasPlayersPlace,
+                            gridEnvironmentName.c_str());
+      }
+      continue;
+    }
     int tutorialHidden = 0;
-    static constexpr std::array<std::string_view, 8> tutorialKeep = {
+    int tutorialPreserved = 0;
+    static constexpr std::array<std::string_view, 9> tutorialKeep = {
         "SceneSetup", "DecoratorContext", "Floor", "LightWithIdManager",
         "FakeMirrorSettings", "BakedReflectionProbeInstaller",
-        "FakeMirrorObjectsInstaller", "SmallTrackLaneRings"};
+        "FakeMirrorObjectsInstaller", "SmallTrackLaneRings", "PlayersPlace"};
     for (auto child : transforms) {
       if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
       const auto name = ObjectName(child);
       if (std::find(tutorialKeep.begin(), tutorialKeep.end(), name) != tutorialKeep.end() ||
-          ContainsGameplayUI(child, transforms))
-        continue; // Never disable tutorial/campaign HUD-containing branches.
+          ContainsGameplayUI(child, transforms)) {
+        ++tutorialPreserved;
+        continue; // Keep HUD, tutorial interaction, mirror and game infrastructure.
+      }
       auto go = child->get_gameObject();
       if (!go || !go->get_activeSelf()) continue;
       hiddenSceneObjects.push_back(go);
       go->SetActive(false);
       ++tutorialHidden;
+      if (tutorialCleanupLogBudget > 0)
+        __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                            "TUTORIAL_CLEANUP_HIDE object=%s", name.c_str());
     }
-    // Keep the mirror (including TrackMirrorSetDepth), but no longer keep
-    // the separate visual Construction object within Floor.
+    // Floor contains tutorial TrackMirror / TrackMirrorSetDepth, which must
+    // remain alive. Hide only the separate decorative Construction visual.
     if (floorTransform) {
       for (auto floorChild : transforms) {
         if (!floorChild ||
@@ -952,11 +971,15 @@ void ApplyEnvironmentAndHudLayout() {
         }
       }
     }
-    if (tutorialHidden) {
+    if (tutorialCleanupLogBudget > 0) {
+      --tutorialCleanupLogBudget;
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "TUTORIAL_CLEANUP hidden=%d floor=mirror-only",
-                          tutorialHidden);
+                          "TUTORIAL_CLEANUP scene=%s byScene=%d byHierarchy=%d hidden=%d preserved=%d children=%d floor=mirror-only",
+                          gridEnvironmentName.c_str(), tutorialByScene,
+                          tutorialByHierarchy, tutorialHidden, tutorialPreserved, childCount);
     }
+    // Only one tutorial Environment root should ever be cleaned in a pass.
+    break;
   }
   // Keep all FloatFX / light controller GameObjects alive. Only renderers
   // and the laser TubeBloomPrePassLight visual outputs are suppressed.
@@ -1426,6 +1449,7 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  tutorialCleanupLogBudget = 4;
   songFinishPending = false;
   songFinishOverlayTicks = 0;
   ClearGridCubeRendererReferences("EnterLevel");
