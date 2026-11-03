@@ -47,7 +47,7 @@ jobs:
           import re
           assert re.fullmatch(r'0\.4\.0-(?:alpha|rc)\.[0-9]+', expected_version), expected_version
           if 'rc' in expected_version:
-              assert expected_version == '0.4.0-rc.2', expected_version
+              assert expected_version == '0.4.0-rc.3', expected_version
           assert mod['version'] == expected_version, (mod['version'], expected_version)
           template = json.load(open('mod.template.json'))
           assert template['version'] == '${version}', template['version']

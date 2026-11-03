@@ -204,6 +204,18 @@ void BeginAlternativeGameplay(bool gameplayEnabled) {
     ApplyPlay(Classification::Unknown, "alternative gameplay key unavailable", gameplayEnabled, false);
 }
 
+bool BeginVerifiedBuiltinTutorial(bool gameplayEnabled) {
+  // Caller MUST have verified TutorialEnvironment + live TutorialController.
+  // An existing normal, required or suggested map policy is never replaced.
+  // This resolves only the missing-key case for the actual Beat Saber tutorial.
+  if (active && playing != Classification::Unknown) return false;
+  ApplyPlay(Classification::Normal, "verified built-in tutorial", gameplayEnabled, false);
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "TUTORIAL_POLICY verified builtin controller; passthroughAllowed=%d",
+                      AllowsPassthrough());
+  return true;
+}
+
 void EndGameplay() {
   active = false;
   playing = Classification::NoMap;

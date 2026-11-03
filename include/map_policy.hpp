@@ -9,6 +9,9 @@ void Initialize(bool overrideEnabled, void (*statusChanged)());
 void SetOverride(bool enabled);
 void BeginGameplay(GlobalNamespace::BeatmapKey const& key, bool isCustom, bool gameplayEnabled);
 void BeginAlternativeGameplay(bool gameplayEnabled);
+// Only call after checking the exact tutorial scene AND a live TutorialController.
+// Never overrides an already classified custom/mod-required map.
+bool BeginVerifiedBuiltinTutorial(bool gameplayEnabled);
 void EndGameplay();
 bool IsGameplayPolicyActive();
 bool AllowsPassthrough();

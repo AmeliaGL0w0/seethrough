@@ -25,6 +25,7 @@
 #include "GlobalNamespace/OVRPlugin.hpp"
 #include "GlobalNamespace/OVRPose.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
+#include "GlobalNamespace/TutorialController.hpp"
 #include "GlobalNamespace/TrackLaneRing.hpp"
 #include "GlobalNamespace/TubeBloomPrePassLightWithId.hpp"
 #include "GlobalNamespace/TubeBloomPrePassLight.hpp"
@@ -1465,6 +1466,16 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
 
 void EnsureMenuTicker();
 
+// The built-in tutorial doesn't use GameplayCoreInstaller, and therefore has
+// no launched BeatmapKey. The Environment scene name alone isn't proof of a
+// vanilla tutorial: custom maps can also select TutorialEnvironment.
+// A live TutorialController is a second, tutorial-specific runtime marker.
+bool HasVerifiedBuiltinTutorialController() {
+  if (gridEnvironmentName != "TutorialEnvironment") return false;
+  return static_cast<bool>(
+      ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::TutorialController*>(true));
+}
+
 void EnterLevel(char const* source) {
   FreezeGuard::Cancel("EnterLevel");
   if (inLevel) {
@@ -1487,9 +1498,17 @@ void EnterLevel(char const* source) {
   beatLineSuppressedUpdates = 0;
   beatLineSuppressionLogBudget = 4;
   if (!MapPolicy::IsGameplayPolicyActive()) {
-    // Alternative installers can start gameplay without GameplayCoreInstaller.
-    // Never borrow a stale custom-map selection as trusted metadata.
-    MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
+    // Tutorial is vanilla gameplay with no BeatmapKey. Other alternative
+    // modes stay fail-closed; don't trust a stale SongCore selection or just
+    // the (potentially reused) environment name.
+    if (HasVerifiedBuiltinTutorialController()) {
+      MapPolicy::BeginVerifiedBuiltinTutorial(gameplayPassthroughEnabled);
+    } else {
+      MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
+      if (gridEnvironmentName == "TutorialEnvironment")
+        __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                            "TUTORIAL_POLICY controller_not_ready; remain fail-closed");
+    }
   }
   gameplayFallbackTick = 0;
   gameplayFallbackLogBudget = 24;
@@ -1905,6 +1924,20 @@ void SeeThroughRuntime::MenuTicker::Update() {
                           passthroughLayer ? 1 : 0, sceneRefreshPasses);
     }
     if (!hasStandardManager && gameplayPassthroughEnabled) {
+      // The TutorialController may be instantiated after the menu departed.
+      // If the initial unknown-metadata policy blocked the tutorial, retry
+      // its narrow verification before spending the single cleanup pass.
+      if (gridEnvironmentName == "TutorialEnvironment" &&
+          !MapPolicy::AllowsPassthrough() &&
+          HasVerifiedBuiltinTutorialController()) {
+        if (MapPolicy::BeginVerifiedBuiltinTutorial(gameplayPassthroughEnabled)) {
+          alternativeGameplayCleanupPasses = 0;
+          alternativeGameplayCleanupAttempts = 0;
+          __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                              "TUTORIAL_POLICY late_verified session=%d tick=%d",
+                              gameplaySessionId, gameplayFallbackTick);
+        }
+      }
       // Calling ApplyEffectIfNeeded here every 30 frames repeatedly scans all
       // Transforms and ring components, causing severe Campaign stutters.
       // Keep XR submission independent; run one delayed full cleanup per
