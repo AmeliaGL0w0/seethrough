@@ -195,6 +195,7 @@ struct HudVisualState {
 std::vector<HudVisualState> modifiedHudVisuals;
 std::vector<::UnityW<::UnityEngine::GameObject>> createdHudBackgrounds;
 ::UnityW<::UnityEngine::GameObject> gridHudBackgroundTemplate;
+::UnityW<::UnityEngine::GameObject> gridEnergyBackgroundTemplate;
 int hudMissingBackgroundLogBudget = 6;
 
 int environmentCleanupDelayFrames = 0;
@@ -1020,21 +1021,27 @@ void ApplyEnvironmentAndHudLayout() {
       return nullptr;
     };
 
-    // Prefer GridEnvironment's existing LeftPanel background for EnergyPanel
-    // and newly created backgrounds. A cached inactive copy keeps its mesh,
-    // shader and material even when the GridEnvironment scene is unloaded.
-    auto preferredBG = directBG(panels[1]);
-    if (gridEnvironmentName == "GridEnvironment" && preferredBG && !gridHudBackgroundTemplate) {
-      auto templateObject = ::UnityEngine::Object::Instantiate(preferredBG->get_gameObject());
-      if (templateObject) {
-        templateObject->SetActive(false);
-        ::UnityEngine::Object::DontDestroyOnLoad(templateObject);
-        gridHudBackgroundTemplate = templateObject;
-      }
+    // Use GridEnvironment's original background for each type of panel when
+    // available: Energy can have a different prefab than Left/Right. Inactive
+    // DontDestroyOnLoad copies let later environments use the same assets.
+    auto leftBG = directBG(panels[1]);
+    auto energyBG = directBG(panels[0]);
+    const auto cacheTemplate = [](::UnityEngine::Transform* source,
+                                  ::UnityW<::UnityEngine::GameObject>& destination) {
+      if (!source || destination) return;
+      auto cached = ::UnityEngine::Object::Instantiate(source->get_gameObject());
+      if (!cached) return;
+      cached->SetActive(false);
+      ::UnityEngine::Object::DontDestroyOnLoad(cached);
+      destination = cached;
+    };
+    if (gridEnvironmentName == "GridEnvironment") {
+      cacheTemplate(leftBG, gridHudBackgroundTemplate);
+      cacheTemplate(energyBG, gridEnergyBackgroundTemplate);
     }
     ::UnityEngine::GameObject* sourceBG =
         gridHudBackgroundTemplate ? static_cast<::UnityEngine::GameObject*>(gridHudBackgroundTemplate)
-                                  : preferredBG ? preferredBG->get_gameObject() : nullptr;
+                                  : leftBG ? leftBG->get_gameObject() : nullptr;
     if (!sourceBG) {
       for (auto panel : panels) {
         auto existing = directBG(panel);
@@ -1047,10 +1054,17 @@ void ApplyEnvironmentAndHudLayout() {
       if (!panel) continue;
       auto background = directBG(panel);
       auto bgGo = background ? background->get_gameObject() : nullptr;
-      if (!bgGo && sourceBG) {
+      auto templateForPanel = sourceBG;
+      if (panel == panels[0]) {
+        if (gridEnergyBackgroundTemplate)
+          templateForPanel = gridEnergyBackgroundTemplate;
+        else if (energyBG)
+          templateForPanel = energyBG->get_gameObject();
+      }
+      if (!bgGo && templateForPanel) {
         // Clone the real native HUD background, including its renderer and
         // materials. A bare new GameObject would have no visible background.
-        bgGo = ::UnityEngine::Object::Instantiate(sourceBG, panel, false);
+        bgGo = ::UnityEngine::Object::Instantiate(templateForPanel, panel, false);
         if (bgGo) {
           bgGo->set_name(::StringW("BG"));
           createdHudBackgrounds.push_back(bgGo);
