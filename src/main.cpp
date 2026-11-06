@@ -660,7 +660,7 @@ void RestoreHudLayout() {
 // rings at GameCore, but Quest may reparent or spawn them after level startup.
 // Never disable TrackLaneRingsManager or any arbitrary GameCore renderers.
 void HideGameplayTrackLaneRings() {
-  if (!EffectShouldRun() || !RingScanWindowOpen()) return;
+  if (!inLevel || !EffectShouldRun() || !RingScanWindowOpen()) return;
   if (!ringScanWindowStarted) {
     ringScanWindowStart = std::chrono::steady_clock::now();
     ringScanWindowStarted = true;
@@ -1579,7 +1579,7 @@ void EnterLevel(char const* source) {
   inLevel = true;
   EnsureMenuTicker();
   environmentCleanupDelayFrames = 3;
-  sceneRefreshPasses = 12;
+  sceneRefreshPasses = 0;
   ResetRingScanWindow();
   ringScanLogBudget = 12;
   ringScanPathLogBudget = 10;
@@ -1707,7 +1707,7 @@ bool RecoverStaleGameplayMenu(char const* source) {
 
 void RefreshSettingEffect() {
   if (EffectShouldRun()) {
-    sceneRefreshPasses = 12;
+    sceneRefreshPasses = 0;
     ApplyEffectIfNeeded();
   } else {
     DisableEffect();
@@ -2194,7 +2194,7 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     gameplayFallbackTick = 0;
     ResetRingScanWindow();
     environmentCleanupDelayFrames = 3;
-    sceneRefreshPasses = 12;
+    sceneRefreshPasses = 0;
     ApplyEffectIfNeeded();
   }
 }
@@ -2255,21 +2255,22 @@ MAKE_HOOK_MATCH(BeatLine_ManualUpdate, &::GlobalNamespace::BeatLine::ManualUpdat
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::StandardLevelGameplayManager::Update, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   StandardLevelGameplayManager_Update(self);
 
-  if (environmentCleanupDelayFrames > 0 && --environmentCleanupDelayFrames == 0 && EffectShouldRun()) {
-    sceneRefreshPasses = 12;
-    ApplyEffectIfNeeded();
-  }
-
-  if (sceneRefreshPasses > 0) {
-    sceneRefreshPasses--;
-    if ((sceneRefreshPasses % 3) == 0) {
+  // One first pass when scene setup has settled; at most one later retry
+  // for delayed HUD/decorative spawns. Previously this did five complete
+  // hierarchy scans during the first 12 gameplay frames.
+  if (environmentCleanupDelayFrames > 0 && --environmentCleanupDelayFrames == 0) {
+    if (EffectShouldRun()) {
       ApplyEffectIfNeeded();
+      sceneRefreshPasses = 30;
     }
+  } else if (sceneRefreshPasses > 0 && --sceneRefreshPasses == 0 &&
+             EffectShouldRun()) {
+    ApplyEffectIfNeeded();
   }
 
   // Scan recently spawned rings only during the first second of each
   // environment load, then stop polling entirely. Restart reopens the window.
-  if (EffectShouldRun() && RingScanWindowOpen()) {
+  if (inLevel && EffectShouldRun() && RingScanWindowOpen()) {
     ++ringScanTick;
     if ((ringScanTick % 30) == 0) HideGameplayTrackLaneRings();
   }
