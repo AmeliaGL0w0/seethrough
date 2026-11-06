@@ -1041,11 +1041,11 @@ void ApplyEnvironmentAndHudLayout() {
     }
     ::UnityEngine::GameObject* sourceBG =
         gridHudBackgroundTemplate ? static_cast<::UnityEngine::GameObject*>(gridHudBackgroundTemplate)
-                                  : leftBG ? leftBG->get_gameObject() : nullptr;
+                                  : (leftBG ? static_cast<::UnityEngine::GameObject*>(leftBG->get_gameObject()) : nullptr);
     if (!sourceBG) {
       for (auto panel : panels) {
         auto existing = directBG(panel);
-        if (existing) { sourceBG = existing->get_gameObject(); break; }
+        if (existing) { sourceBG = static_cast<::UnityEngine::GameObject*>(existing->get_gameObject()); break; }
       }
     }
 
@@ -1053,13 +1053,14 @@ void ApplyEnvironmentAndHudLayout() {
     for (auto panel : panels) {
       if (!panel) continue;
       auto background = directBG(panel);
-      auto bgGo = background ? background->get_gameObject() : nullptr;
+      ::UnityEngine::GameObject* bgGo =
+          background ? static_cast<::UnityEngine::GameObject*>(background->get_gameObject()) : nullptr;
       auto templateForPanel = sourceBG;
       if (panel == panels[0]) {
         if (gridEnergyBackgroundTemplate)
-          templateForPanel = gridEnergyBackgroundTemplate;
+          templateForPanel = static_cast<::UnityEngine::GameObject*>(gridEnergyBackgroundTemplate);
         else if (energyBG)
-          templateForPanel = energyBG->get_gameObject();
+          templateForPanel = static_cast<::UnityEngine::GameObject*>(energyBG->get_gameObject());
       }
       if (!bgGo && templateForPanel) {
         // Clone the real native HUD background, including its renderer and
