@@ -184,20 +184,6 @@ struct HudTransformState {
 };
 std::vector<HudTransformState> modifiedHudTransforms;
 
-// Gameplay HUD changes are reversible when the effect is disabled mid-song.
-// Keep the GridEnvironment LeftPanel/BG as the preferred clone source across
-// scene loads; this is an inactive object, never rendered outside a HUD.
-struct HudVisualState {
-  ::UnityW<::UnityEngine::GameObject> object;
-  bool originallyActive;
-  ::UnityEngine::Vector3 originalScale;
-};
-std::vector<HudVisualState> modifiedHudVisuals;
-std::vector<::UnityW<::UnityEngine::GameObject>> createdHudBackgrounds;
-::UnityW<::UnityEngine::GameObject> gridHudBackgroundTemplate;
-::UnityW<::UnityEngine::GameObject> gridEnergyBackgroundTemplate;
-int hudMissingBackgroundLogBudget = 6;
-
 int environmentCleanupDelayFrames = 0;
 int ringScanTick = 0;
 // A one-second discovery window begins with the FIRST actual ring scan, not
@@ -670,32 +656,6 @@ void RestoreHudLayout() {
   modifiedHudTransforms.clear();
 }
 
-void RememberHudVisual(::UnityEngine::GameObject* go) {
-  if (!go) return;
-  for (auto& state : modifiedHudVisuals) {
-    if (state.object && static_cast<::UnityEngine::GameObject*>(state.object) == go)
-      return;
-  }
-  modifiedHudVisuals.push_back({
-      go, go->get_activeSelf(), go->get_transform()->get_localScale()});
-}
-
-void RestoreHudVisuals(bool sceneAlreadyUnloaded) {
-  if (!sceneAlreadyUnloaded) {
-    for (auto& visual : modifiedHudVisuals) {
-      if (!visual.object) continue;
-      visual.object->get_transform()->set_localScale(visual.originalScale);
-      visual.object->SetActive(visual.originallyActive);
-    }
-    for (auto& created : createdHudBackgrounds) {
-      if (created) ::UnityEngine::Object::Destroy(created);
-    }
-  }
-  // When the old scene is already unloaded these pointers may be stale.
-  modifiedHudVisuals.clear();
-  createdHudBackgrounds.clear();
-}
-
 // Runtime TrackLaneRing components identify real environment rings regardless
 // of their instantiated names or parents. EnvInfo 0.12.8 lists DefaultEnvironment
 // rings at GameCore, but Quest may reparent or spawn them after level startup.
@@ -999,124 +959,33 @@ void ApplyEnvironmentAndHudLayout() {
       }
     }
 
-    // The three game panels are the only background targets. Keep unrelated
-    // HUD canvases/score panels alone. BG is often inactive in the vanilla
-    // environment prefab, so search the inclusive hierarchy snapshot.
-    std::array<Transform*, 3> panels{}; // Energy, Left, Right
-    std::vector<Transform*> panelStack{candidate};
-    while (!panelStack.empty()) {
-      auto item = panelStack.back();
-      panelStack.pop_back();
-      const auto& name = nameOf(item);
-      if (name == "EnergyPanel") panels[0] = item;
-      else if (name == "LeftPanel") panels[1] = item;
-      else if (name == "RightPanel") panels[2] = item;
-      for (auto child : childrenOf(item)) panelStack.push_back(child);
-    }
-
-    const auto directBG = [&childrenOf, &nameOf](Transform* panel) -> Transform* {
-      if (!panel) return nullptr;
-      for (auto child : childrenOf(panel))
-        if (nameOf(child) == "BG") return child;
-      return nullptr;
-    };
-
-    // Use GridEnvironment's original background for each type of panel when
-    // available: Energy can have a different prefab than Left/Right. Inactive
-    // DontDestroyOnLoad copies let later environments use the same assets.
-    auto leftBG = directBG(panels[1]);
-    auto energyBG = directBG(panels[0]);
-    const auto cacheTemplate = [](::UnityEngine::Transform* source,
-                                  ::UnityW<::UnityEngine::GameObject>& destination) {
-      if (!source || destination) return;
-      auto cached = ::UnityEngine::Object::Instantiate(source->get_gameObject());
-      if (!cached) return;
-      cached->SetActive(false);
-      ::UnityEngine::Object::DontDestroyOnLoad(cached);
-      destination = cached;
-    };
-    if (gridEnvironmentName == "GridEnvironment") {
-      cacheTemplate(leftBG, gridHudBackgroundTemplate);
-      cacheTemplate(energyBG, gridEnergyBackgroundTemplate);
-    }
-    ::UnityEngine::GameObject* sourceBG =
-        gridHudBackgroundTemplate ? static_cast<::UnityEngine::GameObject*>(gridHudBackgroundTemplate)
-                                  : (leftBG ? static_cast<::UnityEngine::GameObject*>(leftBG->get_gameObject()) : nullptr);
-    if (!sourceBG) {
-      for (auto panel : panels) {
-        auto existing = directBG(panel);
-        if (existing) { sourceBG = static_cast<::UnityEngine::GameObject*>(existing->get_gameObject()); break; }
-      }
-    }
-
-    int activatedBackgrounds = 0, createdBackgrounds = 0, disabledTops = 0;
-    for (auto panel : panels) {
-      if (!panel) continue;
-      auto background = directBG(panel);
-      ::UnityEngine::GameObject* bgGo =
-          background ? static_cast<::UnityEngine::GameObject*>(background->get_gameObject()) : nullptr;
-      auto templateForPanel = sourceBG;
-      if (panel == panels[0]) {
-        if (gridEnergyBackgroundTemplate)
-          templateForPanel = static_cast<::UnityEngine::GameObject*>(gridEnergyBackgroundTemplate);
-        else if (energyBG)
-          templateForPanel = static_cast<::UnityEngine::GameObject*>(energyBG->get_gameObject());
-      }
-      if (!bgGo && templateForPanel) {
-        // Clone the real native HUD background, including its renderer and
-        // materials. A bare new GameObject would have no visible background.
-        bgGo = ::UnityEngine::Object::Instantiate(templateForPanel, panel, false);
-        if (bgGo) {
-          bgGo->set_name(::StringW("BG"));
-          createdHudBackgrounds.push_back(bgGo);
-          background = bgGo->get_transform();
-          ++createdBackgrounds;
-        }
-      }
-      if (bgGo && background) {
-        bool created = false;
-        for (auto& made : createdHudBackgrounds) {
-          if (made && static_cast<::UnityEngine::GameObject*>(made) == bgGo) {
-            created = true;
-            break;
+    // Vanilla panel BGs do not reliably render when enabled in all
+    // environments, so do not clone or rescale them. Hide the existing BG
+    // objects using reversible gameplay cleanup. Leave Top and HUD UI intact.
+    int hiddenHudBackgrounds = 0;
+    std::vector<Transform*> backgroundStack{candidate};
+    while (!backgroundStack.empty()) {
+      auto item = backgroundStack.back();
+      backgroundStack.pop_back();
+      if (nameOf(item) == "BG") {
+        const auto& parentName = nameOf(item->get_parent());
+        if (parentName == "EnergyPanel" || parentName == "LeftPanel" ||
+            parentName == "RightPanel") {
+          auto backgroundObject = item->get_gameObject();
+          if (backgroundObject && backgroundObject->get_activeSelf()) {
+            hiddenSceneObjects.push_back(backgroundObject);
+            backgroundObject->SetActive(false);
+            ++hiddenHudBackgrounds;
+            ++objectsHidden;
           }
         }
-        if (!created) RememberHudVisual(bgGo);
-        auto local = background->get_localPosition();
-        local.y = 0.6f;
-        // Preserve existing X/Z offsets; match Grid's vertical alignment.
-        if (created) background->set_localPosition(local);
-        else MoveHudPart(background, local);
-        auto scale = background->get_localScale();
-        scale.y = 2.75f;
-        background->set_localScale(scale);
-        if (!bgGo->get_activeSelf()) {
-          bgGo->SetActive(true);
-          ++activatedBackgrounds;
-        }
-
-        // Top is a competing panel overlay. Disable it only where a visible
-        // BG has actually been established.
-        for (auto child : childrenOf(panel)) {
-          if (nameOf(child) != "Top") continue;
-          auto top = child->get_gameObject();
-          if (top && top->get_activeSelf()) {
-            RememberHudVisual(top);
-            top->SetActive(false);
-            ++disabledTops;
-          }
-        }
-      } else if (hudMissingBackgroundLogBudget-- > 0) {
-        __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                            "HUD_BG no background template scene=%s panel=%s",
-                            gridEnvironmentName.c_str(), nameOf(panel).c_str());
       }
+      for (auto child : childrenOf(item)) backgroundStack.push_back(child);
     }
-    if (activatedBackgrounds || createdBackgrounds || disabledTops) {
+    if (hiddenHudBackgrounds) {
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "HUD_BG scene=%s activated=%d created=%d topDisabled=%d",
-                          gridEnvironmentName.c_str(), activatedBackgrounds,
-                          createdBackgrounds, disabledTops);
+                          "HUD_BG hidden=%d scene=%s",
+                          hiddenHudBackgrounds, gridEnvironmentName.c_str());
     }
 
     static constexpr std::array<std::string_view, 6> keep = {
@@ -1662,14 +1531,12 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
                         hiddenSceneObjects.size(), modifiedHudTransforms.size(), changedCameras.size());
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
-    RestoreHudVisuals(true);
     changedCameras.clear();
   } else {
     RestoreCameraClears();
     if (exitTraceActive) AndroidInfo("EXIT_TRACE completed camera restore; begin scene restore");
     RestoreHiddenSceneObjects();
     if (exitTraceActive) AndroidInfo("EXIT_TRACE completed scene restore");
-    RestoreHudVisuals(false);
     RestoreHudLayout();
   }
   if (exitTraceActive) AndroidInfo("EXIT_TRACE begin menu restore");
@@ -2351,7 +2218,6 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
                         modifiedHudTransforms.size(), changedCameras.size());
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
-    RestoreHudVisuals(true);
     changedCameras.clear();
     ClearGridCubeRendererReferences("EnvironmentSceneSetup replaced scene");
     alternativeGameplayCleanupPasses = 0;
