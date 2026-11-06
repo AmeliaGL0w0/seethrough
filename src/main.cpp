@@ -58,6 +58,8 @@
 #include <string_view>
 #include <span>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
 
 // A small persistent Unity component retries underlay creation/submission in
 // menus, where StandardLevelGameplayManager::Update never runs.
@@ -865,109 +867,134 @@ void HideGridCubeVisuals() {
 // The Environment child containing a GameHUD is the scene's actual environment
 // root in EnvInfo. This deliberately avoids manipulating unrelated gameplay
 // hierarchy objects or every GameObject named Environment globally.
+
 void ApplyEnvironmentAndHudLayout() {
-  auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
-  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
-    int namedEnvironment = 0, namedFloor = 0, namedTutorial = 0;
-    for (auto tr : transforms) {
-      if (!tr) continue;
-      const auto name = ObjectName(tr);
-      if (name == "Environment") ++namedEnvironment;
-      if (name == "Floor") ++namedFloor;
-      if (name == "TutorialEnvironment") ++namedTutorial;
+  const auto scanStarted = std::chrono::steady_clock::now();
+  using Transform = ::UnityEngine::Transform;
+  auto transforms = ::UnityEngine::Object::FindObjectsOfType<Transform*>(true);
+
+  // One hierarchy snapshot per cleanup. The old implementation searched every
+  // Transform for every HUD descendant and again for every environment child.
+  // That O(N^2) work caused large hitches during Solo and Party level entry.
+  std::unordered_map<Transform*, std::vector<Transform*>> children;
+  std::unordered_map<Transform*, std::string> names;
+  std::unordered_set<Transform*> uiContainingBranches;
+  std::vector<Transform*> hudCandidates;
+  std::vector<Transform*> environmentRoots;
+  children.reserve(transforms.size());
+  names.reserve(transforms.size());
+  int namedEnvironment = 0, namedFloor = 0, namedTutorial = 0;
+
+  for (auto transform : transforms) {
+    if (!transform) continue;
+    const auto name = ObjectName(transform);
+    names.emplace(transform, name);
+    children[transform->get_parent()].push_back(transform);
+    if (IsHudRootName(name)) hudCandidates.push_back(transform);
+    if (name == "Environment") { environmentRoots.push_back(transform); ++namedEnvironment; }
+    if (name == "Floor") ++namedFloor;
+    if (name == "TutorialEnvironment") ++namedTutorial;
+    if (IsGameplayUIName(name)) {
+      // Equivalent to ContainsGameplayUI(), but mark each ancestor once rather
+      // than scanning the complete scene for each environment branch.
+      auto ancestor = transform;
+      for (int depth = 0; ancestor && depth < 32; ++depth) {
+        uiContainingBranches.insert(ancestor);
+        ancestor = ancestor->get_parent();
+      }
     }
+  }
+
+  const auto nameOf = [&names](Transform* transform) -> std::string const& {
+    static const std::string empty;
+    if (!transform) return empty;
+    auto it = names.find(transform);
+    return it == names.end() ? empty : it->second;
+  };
+  const auto childrenOf = [&children](Transform* parent) -> std::vector<Transform*> const& {
+    static const std::vector<Transform*> empty;
+    auto it = children.find(parent);
+    return it == children.end() ? empty : it->second;
+  };
+
+  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "TUTORIAL_DIAG scan transforms=%zu environmentRoots=%d floorObjects=%d tutorialRoots=%d",
                         transforms.size(), namedEnvironment, namedFloor, namedTutorial);
   }
+
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
-  for (auto candidate : transforms) {
-    if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
-    // Find the nearest Environment ancestor. Campaign can nest its HUD inside
-    // another container instead of placing it directly under Environment.
-    // Only process the outermost HUD root to avoid moving its nested HUD twice.
+  for (auto candidate : hudCandidates) {
     auto environment = candidate->get_parent();
     bool nestedWithinAnotherHud = false;
     for (int depth = 0; environment && depth < 20 &&
-                         ObjectName(environment) != "Environment"; ++depth) {
-      if (IsHudRootName(ObjectName(environment))) nestedWithinAnotherHud = true;
+                         nameOf(environment) != "Environment"; ++depth) {
+      if (IsHudRootName(nameOf(environment))) nestedWithinAnotherHud = true;
       environment = environment->get_parent();
     }
     if (!environment || nestedWithinAnotherHud) continue;
-    hudRoots++;
+    ++hudRoots;
 
-    // Glass Desert is a 360-degree environment with a unique FlyingGameHUD.
-    // Its positioning is intentionally exempt from Linkin Park's flat HUD
-    // layout. EnvInfo 0.12.8 identifies FlyingGameHUD only in Glass Desert.
-    const bool isGlassDesertHud = ObjectName(candidate) == "FlyingGameHUD";
-    if (!isGlassDesertHud) {
+    // Glass Desert keeps its special flying-HUD layout.
+    if (nameOf(candidate) != "FlyingGameHUD") {
       MoveHudPart(candidate, {0.0f, 0.0f, 0.0f});
-      for (auto item : transforms) {
-        if (!item || item == candidate || !ContainsHudAncestor(item, candidate)) continue;
+
+      // Visit only this HUD subtree, not every Transform in the scene.
+      std::vector<Transform*> pending;
+      for (auto child : childrenOf(candidate)) pending.push_back(child);
+      while (!pending.empty()) {
+        auto item = pending.back();
+        pending.pop_back();
+        const auto& name = nameOf(item);
         ::UnityEngine::Vector3 pos;
-        if (ObjectName(item).find("GameHUD") != std::string::npos) {
+        if (name.find("GameHUD") != std::string::npos) {
           MoveHudPart(item, {0.0f, 0.0f, 0.0f});
-          continue;
+        } else if (LinkinParkPositionForHudPart(name, pos)) {
+          MoveHudPart(item, pos);
+          ++hudParts;
         }
-        if (!LinkinParkPositionForHudPart(ObjectName(item), pos)) continue;
-        MoveHudPart(item, pos);
-        hudParts++;
+        for (auto child : childrenOf(item)) pending.push_back(child);
       }
     }
 
-    for (auto child : transforms) {
-      if (!child || child->get_parent() != environment) continue;
+    static constexpr std::array<std::string_view, 6> keep = {
+        "SceneSetup", "DecoratorContext", "LightWithIdManager",
+        "FakeMirrorSettings", "FakeMirrorObjectsInstaller", "ShaderWarmup"};
+    for (auto child : childrenOf(environment)) {
       if (child == candidate) continue;
-      const auto name = ObjectName(child);
-      // Preserve game initialization/DI infrastructure. LightWithIdManager
-      // remains alive because gameplay event callbacks may depend on it.
-      // We disable actual lighting and its visual effect objects, not its registry.
-      static constexpr std::array<std::string_view, 6> keep = {
-          "SceneSetup", "DecoratorContext", "LightWithIdManager",
-          "FakeMirrorSettings", "FakeMirrorObjectsInstaller", "ShaderWarmup"};
-      if (std::find(keep.begin(), keep.end(), name) != keep.end() ||
-          ContainsGameplayUI(child, transforms)) {
-        // Preserve nested Campaign HUD/score panels and their parent branches.
+      const auto& name = nameOf(child);
+      if (std::find(keep.begin(), keep.end(), std::string_view(name)) != keep.end() ||
+          uiContainingBranches.count(child) != 0) {
         continue;
       }
       auto gameObject = child->get_gameObject();
       if (!gameObject || !gameObject->get_activeSelf()) continue;
       gameObject->SetActive(false);
       hiddenSceneObjects.push_back(gameObject);
-      objectsHidden++;
+      ++objectsHidden;
     }
   }
-  // Tutorial has no usual GameHUD under Environment, so the generic
-  // cleanup above never reaches its decorative branches. The previous
-  // fallback required FIVE specific direct children (including SceneSetup),
-  // making a small Quest hierarchy difference skip all tutorial scenery.
-  // Identify the scene via EnvironmentSceneSetupData instead, then confirm
-  // the distinctive Floor child. A three-marker fallback supports builds
-  // where this scene's serialized ID isn't available during the first pass.
+
+  // The built-in tutorial has no ordinary Environment/GameHUD relationship.
+  // Preserve its interactive/mirror branches, hiding only tested decorations.
   const bool tutorialByScene = gridEnvironmentName == "TutorialEnvironment";
-  for (auto tutorialRoot : transforms) {
-    if (!tutorialRoot || ObjectName(tutorialRoot) != "Environment") continue;
+  for (auto tutorialRoot : environmentRoots) {
     bool hasBackColumns = false, hasFloor = false, hasPlayersPlace = false;
-    ::UnityEngine::Transform* floorTransform = nullptr;
-    int childCount = 0;
-    for (auto child : transforms) {
-      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
-      ++childCount;
-      const auto name = ObjectName(child);
+    Transform* floorTransform = nullptr;
+    const auto& directChildren = childrenOf(tutorialRoot);
+    for (auto child : directChildren) {
+      const auto& name = nameOf(child);
       if (name == "BackColumns") hasBackColumns = true;
       else if (name == "Floor") { hasFloor = true; floorTransform = child; }
       else if (name == "PlayersPlace") hasPlayersPlace = true;
     }
     const bool tutorialByHierarchy = hasFloor && hasBackColumns && hasPlayersPlace;
-    // Never touch a generic Environment root, or menu scenery, simply
-    // because it has a Floor. Require the real tutorial scene OR its uniquely
-    // matching hierarchy; in both cases the Floor must be a direct child.
     if (!hasFloor || (!tutorialByScene && !tutorialByHierarchy)) {
       if (tutorialByScene && tutorialCleanupLogBudget > 0) {
         --tutorialCleanupLogBudget;
         __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                            "TUTORIAL_CLEANUP_PROBE skipped root children=%d floor=%d backColumns=%d playersPlace=%d scene=%s",
-                            childCount, hasFloor, hasBackColumns, hasPlayersPlace,
+                            "TUTORIAL_CLEANUP_PROBE skipped root children=%zu floor=%d backColumns=%d playersPlace=%d scene=%s",
+                            directChildren.size(), hasFloor, hasBackColumns, hasPlayersPlace,
                             gridEnvironmentName.c_str());
       }
       continue;
@@ -978,13 +1005,12 @@ void ApplyEnvironmentAndHudLayout() {
         "SceneSetup", "DecoratorContext", "Floor", "LightWithIdManager",
         "FakeMirrorSettings", "BakedReflectionProbeInstaller",
         "FakeMirrorObjectsInstaller", "SmallTrackLaneRings", "PlayersPlace"};
-    for (auto child : transforms) {
-      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
-      const auto name = ObjectName(child);
-      if (std::find(tutorialKeep.begin(), tutorialKeep.end(), name) != tutorialKeep.end() ||
-          ContainsGameplayUI(child, transforms)) {
+    for (auto child : directChildren) {
+      const auto& name = nameOf(child);
+      if (std::find(tutorialKeep.begin(), tutorialKeep.end(), std::string_view(name)) != tutorialKeep.end() ||
+          uiContainingBranches.count(child) != 0) {
         ++tutorialPreserved;
-        continue; // Keep HUD, tutorial interaction, mirror and game infrastructure.
+        continue;
       }
       auto go = child->get_gameObject();
       if (!go || !go->get_activeSelf()) continue;
@@ -995,13 +1021,9 @@ void ApplyEnvironmentAndHudLayout() {
         __android_log_print(ANDROID_LOG_INFO, "Transparency",
                             "TUTORIAL_CLEANUP_HIDE object=%s", name.c_str());
     }
-    // Floor contains tutorial TrackMirror / TrackMirrorSetDepth, which must
-    // remain alive. Hide only the separate decorative Construction visual.
     if (floorTransform) {
-      for (auto floorChild : transforms) {
-        if (!floorChild ||
-            static_cast<::UnityEngine::Transform*>(floorChild->get_parent()) != floorTransform ||
-            ObjectName(floorChild) != "Construction") continue;
+      for (auto floorChild : childrenOf(floorTransform)) {
+        if (nameOf(floorChild) != "Construction") continue;
         auto go = floorChild->get_gameObject();
         if (go && go->get_activeSelf()) {
           hiddenSceneObjects.push_back(go);
@@ -1013,29 +1035,30 @@ void ApplyEnvironmentAndHudLayout() {
     if (tutorialCleanupLogBudget > 0) {
       --tutorialCleanupLogBudget;
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "TUTORIAL_CLEANUP scene=%s byScene=%d byHierarchy=%d hidden=%d preserved=%d children=%d floor=mirror-only",
+                          "TUTORIAL_CLEANUP scene=%s byScene=%d byHierarchy=%d hidden=%d preserved=%d children=%zu floor=mirror-only",
                           gridEnvironmentName.c_str(), tutorialByScene,
-                          tutorialByHierarchy, tutorialHidden, tutorialPreserved, childCount);
+                          tutorialByHierarchy, tutorialHidden, tutorialPreserved, directChildren.size());
     }
-    // Only one tutorial Environment root should ever be cleaned in a pass.
     break;
   }
-  // Keep all FloatFX / light controller GameObjects alive. Only renderers
-  // and the laser TubeBloomPrePassLight visual outputs are suppressed.
   HideGridCubeVisuals();
-  // Component-based discovery also covers instantiated rings that are no longer
-  // direct children of GameCore or do not preserve their original clone names.
   HideGameplayTrackLaneRings();
+
   if (!hudRoots) {
     static int missingHudRootWarnings = 3;
-    if (missingHudRootWarnings-- > 0) {
+    if (missingHudRootWarnings-- > 0)
       PaperLogger.warn("No Environment HUD root located; scene objects were not deactivated in this pass (no legacy renderer fallback).");
-    }
   }
   if ((hudRoots || objectsHidden) && (objectsHidden || hudParts)) {
     PaperLogger.info("Environment cleanup: HUD roots={}, positioned={}, deactivated top-level objects={}",
                      hudRoots, hudParts, objectsHidden);
   }
+  const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now() - scanStarted).count();
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "LEVEL_CLEANUP_TIMING session=%d scene=%s transforms=%zu hudRoots=%d hidden=%d elapsedUs=%lld",
+                      gameplaySessionId, gridEnvironmentName.c_str(), transforms.size(),
+                      hudRoots, objectsHidden, static_cast<long long>(elapsedUs));
 }
 
 void RestoreHiddenSceneObjects() {
