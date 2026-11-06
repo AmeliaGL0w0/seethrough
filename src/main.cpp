@@ -658,7 +658,7 @@ void RestoreHudLayout() {
 // rings at GameCore, but Quest may reparent or spawn them after level startup.
 // Never disable TrackLaneRingsManager or any arbitrary GameCore renderers.
 void HideGameplayTrackLaneRings() {
-  if (!inLevel || !gameplayPassthroughEnabled || !RingScanWindowOpen()) return;
+  if (!EffectShouldRun() || !RingScanWindowOpen()) return;
   if (!ringScanWindowStarted) {
     ringScanWindowStart = std::chrono::steady_clock::now();
     ringScanWindowStarted = true;
@@ -1967,6 +1967,9 @@ void SeeThroughRuntime::MenuTicker::Update() {
                               gameplaySessionId, gameplayFallbackTick);
         }
       }
+      // A verified tutorial may have just changed the policy. Do not create
+      // or submit passthrough on any other disallowed alternative map.
+      if (!EffectShouldRun()) return;
       // Calling ApplyEffectIfNeeded here every 30 frames repeatedly scans all
       // Transforms and ring components, causing severe Campaign stutters.
       // Keep XR submission independent; run one delayed full cleanup per
@@ -2243,7 +2246,7 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
 
   // Scan recently spawned rings only during the first second of each
   // environment load, then stop polling entirely. Restart reopens the window.
-  if (inLevel && gameplayPassthroughEnabled && RingScanWindowOpen()) {
+  if (EffectShouldRun() && RingScanWindowOpen()) {
     ++ringScanTick;
     if ((ringScanTick % 30) == 0) HideGameplayTrackLaneRings();
   }
