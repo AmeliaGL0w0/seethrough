@@ -7,10 +7,13 @@
 #include "bsml/shared/BSML.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Settings.hpp"
+#include "bsml/shared/Helpers/creation.hpp"
 #include "bsml/shared/BSML/Components/Settings/ToggleSetting.hpp"
 #include "custom-types/shared/macros.hpp"
 #include "custom-types/shared/register.hpp"
 #include "UnityEngine/MonoBehaviour.hpp"
+#include "HMUI/FlowCoordinator.hpp"
+#include "HMUI/ViewController.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetupData.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
@@ -67,6 +70,25 @@ DECLARE_CLASS_CODEGEN(SeeThroughRuntime, MenuTicker, ::UnityEngine::MonoBehaviou
     DECLARE_INSTANCE_METHOD(void, Update);
 };
 DEFINE_TYPE(SeeThroughRuntime, MenuTicker);
+
+// Main-menu Mods entry. Keep the Solo gameplay toggles separate from the
+// customization sliders so the Solo Mods tab stays uncluttered.
+DECLARE_CLASS_CODEGEN(SeeThroughRuntime, CustomizationViewController, HMUI::ViewController) {
+    DECLARE_OVERRIDE_METHOD_MATCH(void, DidActivate, &HMUI::ViewController::DidActivate,
+                                  bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling);
+};
+DEFINE_TYPE(SeeThroughRuntime, CustomizationViewController);
+
+DECLARE_CLASS_CODEGEN(SeeThroughRuntime, CustomizationFlowCoordinator, HMUI::FlowCoordinator) {
+    DECLARE_INSTANCE_FIELD(SeeThroughRuntime::CustomizationViewController*, customizationView);
+    DECLARE_INSTANCE_METHOD(void, Awake);
+    DECLARE_OVERRIDE_METHOD_MATCH(void, DidActivate, &HMUI::FlowCoordinator::DidActivate,
+                                  bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling);
+    DECLARE_OVERRIDE_METHOD_MATCH(void, BackButtonWasPressed,
+                                  &HMUI::FlowCoordinator::BackButtonWasPressed,
+                                  HMUI::ViewController* topViewController);
+};
+DEFINE_TYPE(SeeThroughRuntime, CustomizationFlowCoordinator);
 
 static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 // Stores the ID and version of our mod, and is sent to
@@ -1793,6 +1815,25 @@ void RegisterGameplaySetupToggle() {
               });
           if (menuToggle) menuToggle->get_gameObject()->set_name("SeeThroughMenuToggle");
 
+        },
+        BSML::MenuType::All);
+  } catch (...) {
+    AndroidInfo("BSML gameplay setup toggle registration threw an exception.");
+    PaperLogger.warn("BSML gameplay setup toggle registration threw an exception.");
+    return;
+  }
+
+  if (bsmlRegistered) {
+    PaperLogger.info("Registered gameplay setup toggle.");
+  } else {
+    PaperLogger.warn("Failed to register gameplay setup toggle.");
+  }
+}
+void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
+  if (!viewRoot) return;
+  auto container = BSML::Lite::CreateScrollableSettingsContainer(viewRoot);
+  auto settingsParent = container ? container->get_transform() : viewRoot;
+  // Existing customization settings, moved out of the Solo Mods tab.
           // Quest BSML's ScrollViewContentContainer has childControlHeight=false.
           // LayoutElement preferredHeight ALONE is ignored there: the scroll
           // group's child height is taken from RectTransform.sizeDelta.y.
@@ -1825,28 +1866,6 @@ void RegisterGameplaySetupToggle() {
             BSML::Lite::AddHoverHint(mapOverrideToggle->get_transform(),
                 "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
           }
-
-          addSpacer(6.0f);
-          auto header = BSML::Lite::CreateText(settingsParent, "Passthrough customization");
-          if (header) {
-            header->set_fontSize(5.25f);
-            header->set_alignment(::TMPro::TextAlignmentOptions::Center);
-            header->set_enableWordWrapping(false);
-            // Center the heading across a full settings-row width. The
-            // real RectTransform height (not only the LayoutElement) is
-            // essential when using Quest BSML's non-controlling scroll layout.
-            auto rect = header->get_rectTransform();
-            if (rect) rect->set_sizeDelta({84.0f, 12.0f});
-            auto go = header->get_gameObject();
-            auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
-            if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
-            if (layout) {
-              layout->set_minHeight(12.0f);
-              layout->set_preferredHeight(12.0f);
-              layout->set_flexibleHeight(0.0f);
-            }
-          }
-          addSpacer(4.0f);
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.
@@ -1952,21 +1971,39 @@ void RegisterGameplaySetupToggle() {
                 WriteFloatConfig(kContrastConfigKey, colorSettings.contrast);
                 changeColor();
               });
-        },
-        BSML::MenuType::All);
-  } catch (...) {
-    AndroidInfo("BSML gameplay setup toggle registration threw an exception.");
-    PaperLogger.warn("BSML gameplay setup toggle registration threw an exception.");
-    return;
-  }
 
-  if (bsmlRegistered) {
-    PaperLogger.info("Registered gameplay setup toggle.");
-  } else {
-    PaperLogger.warn("Failed to register gameplay setup toggle.");
+}
+
+} // namespace
+
+void SeeThroughRuntime::CustomizationViewController::DidActivate(
+    bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
+  if (!firstActivation) return;
+  BuildCustomizationPanel(this->get_transform());
+}
+
+void SeeThroughRuntime::CustomizationFlowCoordinator::Awake() {
+  if (!customizationView) {
+    customizationView = BSML::Helpers::CreateViewController<
+        SeeThroughRuntime::CustomizationViewController*>();
   }
 }
-} // namespace
+
+void SeeThroughRuntime::CustomizationFlowCoordinator::DidActivate(
+    bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
+  if (!firstActivation) return;
+  SetTitle("SeeThrough Customization", HMUI::ViewController::AnimationType::In);
+  this->____showBackButton = true;
+  ProvideInitialViewControllers(customizationView, nullptr, nullptr, nullptr, nullptr);
+}
+
+void SeeThroughRuntime::CustomizationFlowCoordinator::BackButtonWasPressed(
+    HMUI::ViewController* topViewController) {
+  if (this->____parentFlowCoordinator) {
+    this->____parentFlowCoordinator->DismissFlowCoordinator(
+        this, HMUI::ViewController::AnimationDirection::Horizontal, nullptr, false);
+  }
+}
 
 void SeeThroughRuntime::MenuTicker::Update() {
   FreezeGuard::Pulse();
@@ -2407,6 +2444,9 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   AndroidInfo("hooks installed");
 
   RegisterGameplaySetupToggle();
+  BSML::Register::RegisterMainMenu<
+      SeeThroughRuntime::CustomizationFlowCoordinator*>(
+      "SeeThrough", "Customize passthrough appearance and map settings");
 
   PaperLogger.info("Installed all hooks!");
   AndroidInfo("late_load completed");
