@@ -48,6 +48,8 @@
 #include "UnityEngine/Vector3.hpp"
 
 #include <android/log.h>
+#include <atomic>
+#include <dlfcn.h>
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -223,6 +225,28 @@ int alternativeGameplayCleanupAttempts = 0;
 bool EffectShouldRun() {
   return (inLevel && gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough()) ||
          (!inLevel && inMainMenu && menuPassthroughEnabled);
+}
+
+// This is published only by SeeThrough's Unity lifecycle thread. It is safe
+// for GraphicsTweaks' GLES thread to read, without touching Unity objects.
+std::atomic<int> publishedPassthroughForScene{0};
+
+// Optional optimization integration: GT isn't required for SeeThrough.
+// Notify it when the actual visible-layer state changes so it can refresh
+// its depth-texture policy on this same Unity thread.
+void PublishPassthroughForScene(bool enabled) {
+  const int value = enabled ? 1 : 0;
+  const int previous = publishedPassthroughForScene.exchange(
+      value, std::memory_order_acq_rel);
+  if (previous == value) return;
+
+  void* gt = dlopen("libgraphicstweaks.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!gt) return;
+  using NotifyFn = void (*)(int);
+  auto notify = reinterpret_cast<NotifyFn>(
+      dlsym(gt, "GraphicsTweaks_OnSeeThroughPassthroughChanged"));
+  if (notify) notify(value);
+  dlclose(gt);
 }
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
@@ -1249,6 +1273,7 @@ void SetPassthroughVisible(bool visible) {
   SetOvrManagerPassthroughEnabled(visible);
 
   if (!passthroughLayer) {
+    PublishPassthroughForScene(false);
     return;
   }
 
@@ -1274,6 +1299,10 @@ void SetPassthroughVisible(bool visible) {
     TryCreateOverlayLayerDirectly("SetPassthroughVisible");
     SubmitOverlayLayerDirectly("SetPassthroughVisible");
   }
+  // Reflect both the current scene's menu/gameplay/map policy and the
+  // requested visibility of an existing SeeThrough layer. A config toggle
+  // alone is NOT evidence that passthrough is enabled for this scene.
+  PublishPassthroughForScene(visible && EffectShouldRun());
 }
 
 void ForcePassthroughLayerLifecycleOnce() {
@@ -2323,4 +2352,11 @@ MOD_EXTERN_FUNC void late_load() noexcept {
 
   PaperLogger.info("Installed all hooks!");
   AndroidInfo("late_load completed");
+}
+
+// Export a tiny, thread-safe ABI. Consumers must not dereference Unity/IL2CPP
+// objects on their render thread to determine the current passthrough mode.
+extern "C" __attribute__((visibility("default")))
+int SeeThrough_IsPassthroughEnabledForCurrentScene() noexcept {
+  return publishedPassthroughForScene.load(std::memory_order_acquire);
 }
