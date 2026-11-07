@@ -475,6 +475,15 @@ void RequestBoundarySuppression(bool suppress, char const* context) {
     boundarySuppressionConfirmed = false;
   }
 
+  // Most calls are from the overlay's per-frame submit. Fast-path them
+  // before looking up any Unity objects (a manager search may traverse a
+  // large scene and would undo the level-load performance improvements).
+  if (boundarySuppressionConfirmed) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!stateChanged && now - boundaryLastRequest < std::chrono::seconds(1))
+    return;
+  boundaryLastRequest = now;
+
   // Keep OVRManager's requested state consistent with its passthrough layer.
   // On some Beat Saber Quest scenes OVRManager.instance is absent, so this
   // field alone is not sufficient: also use the underlying OVRPlugin API.
@@ -482,12 +491,6 @@ void RequestBoundarySuppression(bool suppress, char const* context) {
   if (manager) {
     manager->__cordl_internal_set_shouldBoundaryVisibilityBeSuppressed(suppress);
   }
-
-  if (boundarySuppressionConfirmed) return;
-  const auto now = std::chrono::steady_clock::now();
-  if (!stateChanged && now - boundaryLastRequest < std::chrono::seconds(1))
-    return;
-  boundaryLastRequest = now;
 
   try {
     auto result = ::GlobalNamespace::OVRPlugin::RequestBoundaryVisibility(
@@ -2073,6 +2076,9 @@ void SeeThroughRuntime::CustomizationFlowCoordinator::BackButtonWasPressed(
 
 void SeeThroughRuntime::MenuTicker::Update() {
   FreezeGuard::Pulse();
+  if (!boundarySuppressionDesired && !boundarySuppressionConfirmed) {
+    RequestBoundarySuppression(false, "TickerRestoreRetry");
+  }
   // Ensure a missing/disabled overlay or policy change releases the boundary
   // even when a gameplay manager stops calling its normal Update callback.
   if (boundarySuppressionDesired &&
