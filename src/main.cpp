@@ -146,6 +146,10 @@ bool ovrManagerPassthroughRequested = false;
 bool ovrManagerStateCaptured = false;
 bool originalOvrManagerPassthroughEnabled = false;
 bool passthroughLayerLifecycleForced = false;
+// Only after a *failed* standard level with no menu yet: defer destroying the
+// OVR overlay until the next destination (restart gameplay vs actual menu)
+// is known. Normal toggles, ordinary exits, and other starts are unchanged.
+bool failedRestartOverlayHoldPending = false;
 // Meta Contextual Boundary API request state. Never suppress until an
 // actual SeeThrough passthrough layer has submitted successfully.
 bool boundarySuppressionDesired = false;
@@ -1588,13 +1592,26 @@ void ApplyEffectIfNeeded() {
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
 }
 
-void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel = false) {
+void DisableEffect(bool gameplaySceneAlreadyUnloaded = false,
+                   bool enteringLevel = false,
+                   bool preserveOverlayForFailedRestart = false) {
   SetGameplayMenuFeetVisible(false);
+  // A failed song can immediately relaunch without visiting the menu.
+  // Only in that transition, preserve the *same* active OVROverlay so
+  // OnDisable cannot leave a camera-rendering callback on a destroyed object.
+  // Still release boundary and notify GT that the outgoing scene is finished.
+  // In every other case keep #223's normal full teardown, which makes the
+  // menu toggle work correctly.
+  if (preserveOverlayForFailedRestart) {
+    RequestBoundarySuppression(false, "FailedRestartHold");
+    PublishPassthroughForScene(false);
+  } else {
+    SetPassthroughVisible(false);
+  }
   // When Campaign returns without StandardLevelGameplayManager exit hooks,
   // by the time the menu is detected the gameplay scene has already unloaded.
   // UnityW wrapper pointer checks are not sufficient to safely call SetActive
   // on objects destroyed by that unload. Discard these stale scene references.
-  SetPassthroughVisible(false);
   ResetHealthOutlineAnimation();
   RestoreGridCubeVisuals(gameplaySceneAlreadyUnloaded);
   if (gameplaySceneAlreadyUnloaded) {
@@ -1672,7 +1689,18 @@ void EnterLevel(char const* source) {
                       source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
   // Restore menu decorations before gameplay, but keep MenuEnvironmentCore
   // disabled until gameplay exits to prevent menu fog leaking into levels.
-  DisableEffect(false, true);
+  // Only a directly following standard gameplay launch after a failed song
+  // may reuse the old layer; a normal menu-originated start still uses #223's
+  // full disable/enable path. A map blocked by policy never reuses passthrough.
+  const bool reuseFailedRestartOverlay =
+      failedRestartOverlayHoldPending &&
+      std::string_view(source) == "GameplayCoreInstaller" &&
+      !inMainMenu && gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough();
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+      "FAILED_RESTART enter session=%d pending=%d reuse=%d source=%s",
+      gameplaySessionId, failedRestartOverlayHoldPending, reuseFailedRestartOverlay, source);
+  failedRestartOverlayHoldPending = false;
+  DisableEffect(false, true, reuseFailedRestartOverlay);
   inMainMenu = false;
   inLevel = true;
   EnsureMenuTicker();
@@ -1712,11 +1740,12 @@ void EnsureMenuTicker() {
   PlaylistWhitelist::StartOnce(nullptr);
 }
 
-void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
+void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false,
+               bool preserveOverlayForFailedRestart = false) {
   // Tear down only after gameplay actually ends, not at the song-finish event.
   if (!inLevel) return;
   AuditPassthroughOverlays("before-level-exit");
-  DisableEffect(gameplaySceneAlreadyUnloaded);
+  DisableEffect(gameplaySceneAlreadyUnloaded, false, preserveOverlayForFailedRestart);
   AuditPassthroughOverlays("after-level-exit");
   inLevel = false;
   inMainMenu = false;
@@ -1744,6 +1773,15 @@ void EnterMenu() {
   // actually enter the menu; UI navigation must not toggle scenery.
   if (enteringMenuScene && !hiddenMenuObjects.empty()) RestoreHiddenMenuObjects();
   inMainMenu = true;
+  if (failedRestartOverlayHoldPending) {
+    // We reached an actual menu/results scene instead of an immediate level
+    // restart. Apply the normal #223 OFF path only if passthrough isn't needed
+    // here; the failed-results outline hold/fade remains respected.
+    failedRestartOverlayHoldPending = false;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+        "FAILED_RESTART cancelled: destination=menu shouldRun=%d", EffectShouldRun());
+    if (!EffectShouldRun()) SetPassthroughVisible(false);
+  }
   if (enteringMenuScene) {
     menuOverlayRetryCycles = 0;
     menuOverlayRetryFrames = 0;
@@ -2532,7 +2570,22 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy,
                 &::GlobalNamespace::StandardLevelGameplayManager::OnDestroy,
                 void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   FreezeGuard::Arm(gameplaySessionId);
-  ExitLevel("OnDestroy");
+  // This is the only place that can arm the special overlay hold. Level-end
+  // state comes from Beat Saber's manager, not health-outline configuration.
+  // We don't know whether the failed level will auto-restart until its next
+  // destination appears; keep the layer alive temporarily and let EnterLevel
+  // reuse it, or EnterMenu turn it off normally.
+  const int gameState = self ? self->__cordl_internal_get__gameState().value__ : -1;
+  const int endState = self ? self->get_levelEndStateType().value__ : -1;
+  const bool failed = gameState == 5 || endState == 2;
+  const bool holdForPotentialRestart =
+      inLevel && failed && EffectShouldRun() && passthroughLayer &&
+      !IsActualMenuSceneLoaded();
+  failedRestartOverlayHoldPending = holdForPotentialRestart;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+      "FAILED_RESTART destroy session=%d gameState=%d endState=%d failed=%d hold=%d",
+      gameplaySessionId, gameState, endState, failed, holdForPotentialRestart);
+  ExitLevel("OnDestroy", false, holdForPotentialRestart);
   StandardLevelGameplayManager_OnDestroy(self);
 }
 
