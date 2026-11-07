@@ -1,20 +1,18 @@
 #pragma once
 #include "config-utils/shared/config-utils.hpp"
 
-// Preserve JSON keys from the original Transparency configuration.
+// Keep existing live settings compatible with previous SeeThrough installs.
 DECLARE_CONFIG(ModConfig) {
     CONFIG_VALUE(Enabled, bool, "enabled", true);
     CONFIG_VALUE(MenuEnabled, bool, "menu_enabled", false);
     CONFIG_VALUE(AllowProtectedMaps, bool, "allow_passthrough_on_modded_maps", false);
-    CONFIG_VALUE(Opacity, float, "opacity", 1.0f); // legacy key; alpha.5 always uses full opacity
     CONFIG_VALUE(Brightness, float, "brightness", 0.0f);
     CONFIG_VALUE(Contrast, float, "contrast", 0.0f);
-    CONFIG_VALUE(OutlineEffect, bool, "outline_effect", false); // independent experimental edge rendering
+    CONFIG_VALUE(OutlineEffect, bool, "outline_effect", false);
     CONFIG_VALUE(OutlineRed, float, "outline_red", 0.04f);
     CONFIG_VALUE(OutlineGreen, float, "outline_green", 0.62f);
     CONFIG_VALUE(OutlineBlue, float, "outline_blue", 0.76f);
-    CONFIG_VALUE(OutlineHealthFlash, bool, "outline_health_flash", false); // health-loss flash and low-energy pulse
-    CONFIG_VALUE(Saturation, float, "saturation", -0.50f); // legacy key, ignored by LUT
+    CONFIG_VALUE(OutlineHealthFlash, bool, "outline_health_flash", false);
     CONFIG_VALUE(ColorMode, int, "color_mode", 0);
     CONFIG_VALUE(RgbRed, float, "rgb_red", 1.0f);
     CONFIG_VALUE(RgbGreen, float, "rgb_green", 1.0f);
