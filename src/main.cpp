@@ -17,6 +17,9 @@
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetupData.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
+#include "GlobalNamespace/PlayerSpecificSettings.hpp"
+#include "GlobalNamespace/EnvironmentEffectsFilterPreset.hpp"
+#include "System/Nullable_1.hpp"
 #include "GlobalNamespace/GameEnergyCounter.hpp"
 #include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
 #include "songcore/shared/SongLoader/CustomBeatmapLevel.hpp"
@@ -2262,16 +2265,34 @@ MAKE_HOOK_MATCH(MainMenuViewController_DidActivate, &::GlobalNamespace::MainMenu
   EnterMenu();
 }
 
-MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::GameplayCoreInstaller::InstallBindings, void, ::GlobalNamespace::GameplayCoreInstaller* self) {
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LIFECYCLE GameplayCoreInstaller begin inLevel=%d", inLevel);
+MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings,
+                &::GlobalNamespace::GameplayCoreInstaller::InstallBindings,
+                void, ::GlobalNamespace::GameplayCoreInstaller* self) {
+  auto* sceneData = self ? self->_sceneSetupData : nullptr;
+  // The installer consumes these scene-local settings. Supply a copy BEFORE
+  // vanilla binds them so the player's saved Lightshow selection stays intact.
+  // Match the exact map policy: protected custom maps must not be modified when
+  // gameplay passthrough is blocked.
+  if (sceneData && sceneData->beatmapLevel && sceneData->playerSpecificSettings &&
+      gameplayPassthroughEnabled) {
+    const bool isCustom = static_cast<bool>(
+        i2c::try_cast<SongCore::SongLoader::CustomBeatmapLevel*>(sceneData->beatmapLevel));
+    if (MapPolicy::AllowsPassthroughForLaunchedBeatmap(sceneData->beatmapKey, isCustom)) {
+      using FilterPreset = ::GlobalNamespace::EnvironmentEffectsFilterPreset;
+      const ::System::Nullable_1<FilterPreset> noEffects(true, FilterPreset::NoEffects);
+      auto* temporarySettings = sceneData->playerSpecificSettings->CopyWith(
+          {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+          {}, {}, {}, {}, {}, {}, {}, noEffects, noEffects, {});
+      if (temporarySettings) {
+        sceneData->__cordl_internal_set_playerSpecificSettings(temporarySettings);
+        __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                            "LIGHTSHOW forced NoEffects for passthrough gameplay (saved settings unchanged)");
+      }
+    }
+  }
+
   GameplayCoreInstaller_InstallBindings(self);
-  AndroidInfo("LIFECYCLE GameplayCoreInstaller original complete");
-  // Compare the *launched* beatmapKey against SongCore's selected difficulty.
-  // If the metadata is stale or missing for a custom level, fail closed.
-  auto sceneData = self->_sceneSetupData;
-  // Exact Beat Saber 1.45.3 characteristic values: 4 = 360Degree,
-  // 5 = 90Degree. Other characteristics (including Standard) are untouched.
+  // Match the *launched* beatmap key, not a potentially stale menu selection.
   rotationalBeatmapActive = false;
   if (sceneData && sceneData->beatmapLevel) {
     rotationalBeatmapActive =
