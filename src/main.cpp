@@ -55,6 +55,7 @@
 #include <dlfcn.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cctype>
 #include <chrono>
 #include <string>
@@ -175,12 +176,23 @@ SeeThroughColor::Settings colorSettings{};
 // Independent Meta passthrough edge highlighting. Keep LUT brightness and
 // contrast editable during tuning; no forced/temporary value overrides.
 bool outlineEffectEnabled = false;
+float outlineRed = 0.04f;
+float outlineGreen = 0.62f;
+float outlineBlue = 0.76f;
 // BSML's scrollable settings container lays out direct children correctly.
  // Nested VerticalLayoutGroups did not reserve height and made all sliders overlap.
  // Keep the individual slider GameObjects as direct rows; only toggle their visibility.
 std::array<::UnityW<::UnityEngine::GameObject>, 3> rgbModeRows{};
 std::array<::UnityW<::UnityEngine::GameObject>, 3> hslModeRows{};
 std::array<::UnityW<::UnityEngine::GameObject>, 3> hsvModeRows{};
+std::array<::UnityW<::UnityEngine::GameObject>, 3> outlineColorRows{};
+
+void RefreshOutlineRows() {
+  // The outline RGB settings are separate from the main passthrough RGB mode.
+  // Keep them in the normal scroll layout, but only show them when enabled.
+  for (auto& row : outlineColorRows)
+    if (row) row->SetActive(outlineEffectEnabled);
+}
 
 void RefreshModeGroups() {
   const auto showRows = [](auto& rows, bool visible) {
@@ -293,15 +305,27 @@ void ApplyPassthroughVisualStyle() {
   // Keep the existing LUT, opacity and user-controlled brightness/contrast
   // untouched so the user can tune the dark background independently.
   SeeThroughColor::Apply(passthroughLayer);
+  bool styleChanged = false;
   if (passthroughLayer->get_edgeRenderingEnabled() != outlineEffectEnabled) {
     passthroughLayer->set_edgeRenderingEnabled(outlineEffectEnabled);
-    if (outlineEffectEnabled) {
-      passthroughLayer->set_edgeColor(::UnityEngine::Color(0.04f, 0.62f, 0.76f, 1.0f));
+    styleChanged = true;
+  }
+  if (outlineEffectEnabled) {
+    const auto current = passthroughLayer->get_edgeColor();
+    const auto same = [](float a, float b) { return std::abs(a - b) < 0.0001f; };
+    if (!same(current.r, outlineRed) || !same(current.g, outlineGreen) ||
+        !same(current.b, outlineBlue) || !same(current.a, 1.0f)) {
+      passthroughLayer->set_edgeColor(
+          ::UnityEngine::Color(outlineRed, outlineGreen, outlineBlue, 1.0f));
+      styleChanged = true;
     }
+  }
+  if (styleChanged) {
     passthroughLayer->SetStyleDirty();
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "OUTLINE_STYLE enabled=%d brightness=%.2f contrast=%.2f",
-                        outlineEffectEnabled, colorSettings.brightness, colorSettings.contrast);
+                        "OUTLINE_STYLE enabled=%d rgb=%.2f,%.2f,%.2f brightness=%.2f contrast=%.2f",
+                        outlineEffectEnabled, outlineRed, outlineGreen, outlineBlue,
+                        colorSettings.brightness, colorSettings.contrast);
   }
 }
 
@@ -1955,6 +1979,7 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
               settingsParent, "Outline Effect", outlineEffectEnabled, [](bool enabled) {
                 outlineEffectEnabled = enabled;
                 getModConfig().OutlineEffect.SetValue(enabled);
+                RefreshOutlineRows();
                 if (EffectShouldRun() && passthroughLayer) {
                   ApplyPassthroughVisualStyle();
                   passthroughLayer->SyncToOverlay();
@@ -1963,8 +1988,41 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
           if (outlineToggle) {
             outlineToggle->get_gameObject()->set_name("SeeThroughOutlineEffectToggle");
             BSML::Lite::AddHoverHint(outlineToggle->get_transform(),
-                "Highlight real-world edges in teal. Brightness and contrast remain adjustable for tuning.");
+                "Highlight real-world edges using your own RGB color. Brightness and contrast remain freely adjustable.");
           }
+          // Independent edge color controls; no interaction with the existing
+          // RGB/HSL/HSV feed tint or brightness/contrast slider values.
+          const auto refreshOutlineColor = []() {
+            if (EffectShouldRun() && passthroughLayer) {
+              ApplyPassthroughVisualStyle();
+              passthroughLayer->SyncToOverlay();
+            }
+          };
+          auto outlineRedSlider = BSML::Lite::CreateSliderSetting(
+              settingsParent, "Outline Red", 0.01f, outlineRed, 0.0f, 1.0f,
+              0.05f, true, {0, 0}, [refreshOutlineColor](float value) {
+                outlineRed = std::clamp(value, 0.0f, 1.0f);
+                getModConfig().OutlineRed.SetValue(outlineRed);
+                refreshOutlineColor();
+              });
+          if (outlineRedSlider) outlineColorRows[0] = outlineRedSlider->get_gameObject();
+          auto outlineGreenSlider = BSML::Lite::CreateSliderSetting(
+              settingsParent, "Outline Green", 0.01f, outlineGreen, 0.0f, 1.0f,
+              0.05f, true, {0, 0}, [refreshOutlineColor](float value) {
+                outlineGreen = std::clamp(value, 0.0f, 1.0f);
+                getModConfig().OutlineGreen.SetValue(outlineGreen);
+                refreshOutlineColor();
+              });
+          if (outlineGreenSlider) outlineColorRows[1] = outlineGreenSlider->get_gameObject();
+          auto outlineBlueSlider = BSML::Lite::CreateSliderSetting(
+              settingsParent, "Outline Blue", 0.01f, outlineBlue, 0.0f, 1.0f,
+              0.05f, true, {0, 0}, [refreshOutlineColor](float value) {
+                outlineBlue = std::clamp(value, 0.0f, 1.0f);
+                getModConfig().OutlineBlue.SetValue(outlineBlue);
+                refreshOutlineColor();
+              });
+          if (outlineBlueSlider) outlineColorRows[2] = outlineBlueSlider->get_gameObject();
+          RefreshOutlineRows();
           addSpacer(6.0f);
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
@@ -2513,6 +2571,9 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
   outlineEffectEnabled = getModConfig().OutlineEffect.GetValue();
+  outlineRed = std::clamp(getModConfig().OutlineRed.GetValue(), 0.0f, 1.0f);
+  outlineGreen = std::clamp(getModConfig().OutlineGreen.GetValue(), 0.0f, 1.0f);
+  outlineBlue = std::clamp(getModConfig().OutlineBlue.GetValue(), 0.0f, 1.0f);
   colorSettings.mode = static_cast<SeeThroughColor::Mode>(
       std::clamp(getModConfig().ColorMode.GetValue(), 0, 2));
   colorSettings.rgbRed = std::clamp(getModConfig().RgbRed.GetValue(), 0.0f, 2.0f);
