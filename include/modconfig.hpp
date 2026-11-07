@@ -9,6 +9,7 @@ DECLARE_CONFIG(ModConfig) {
     CONFIG_VALUE(Opacity, float, "opacity", 1.0f); // legacy key; alpha.5 always uses full opacity
     CONFIG_VALUE(Brightness, float, "brightness", 0.0f);
     CONFIG_VALUE(Contrast, float, "contrast", 0.0f);
+    CONFIG_VALUE(OutlineEffect, bool, "outline_effect", false); // independent experimental edge rendering
     CONFIG_VALUE(Saturation, float, "saturation", -0.50f); // legacy key, ignored by LUT
     CONFIG_VALUE(ColorMode, int, "color_mode", 0);
     CONFIG_VALUE(RgbRed, float, "rgb_red", 1.0f);
