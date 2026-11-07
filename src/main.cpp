@@ -1789,7 +1789,14 @@ void EnterMenu() {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
   }
-  if (EffectShouldRun()) ApplyEffectIfNeeded();
+  if (EffectShouldRun()) {
+    ApplyEffectIfNeeded();
+  } else if (enteringMenuScene && passthroughLayer) {
+    // A gameplay->menu transition can recreate menu cameras after the level
+    // already hid the persistent underlay. Reapply the visual OFF state once
+    // the destination menu exists, without stopping the native XR session.
+    SetPassthroughVisible(false);
+  }
 }
 
 // Recovery shared by menu ticker and settings callbacks. Campaign (or other
