@@ -7,13 +7,17 @@
 #include "bsml/shared/BSML.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Settings.hpp"
+#include "bsml/shared/Helpers/creation.hpp"
 #include "bsml/shared/BSML/Components/Settings/ToggleSetting.hpp"
 #include "custom-types/shared/macros.hpp"
 #include "custom-types/shared/register.hpp"
 #include "UnityEngine/MonoBehaviour.hpp"
+#include "HMUI/FlowCoordinator.hpp"
+#include "HMUI/ViewController.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetupData.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
+#include "GlobalNamespace/GameEnergyCounter.hpp"
 #include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
 #include "songcore/shared/SongLoader/CustomBeatmapLevel.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Misc.hpp"
@@ -25,15 +29,18 @@
 #include "GlobalNamespace/OVRPlugin.hpp"
 #include "GlobalNamespace/OVRPose.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
+#include "GlobalNamespace/ResultsViewController.hpp"
+#include "GlobalNamespace/LevelCompletionResults.hpp"
+#include "GlobalNamespace/LevelCompletionResultsBase.hpp"
 #include "GlobalNamespace/TutorialController.hpp"
 #include "GlobalNamespace/TrackLaneRing.hpp"
 #include "GlobalNamespace/TubeBloomPrePassLightWithId.hpp"
 #include "GlobalNamespace/TubeBloomPrePassLight.hpp"
 #include "GlobalNamespace/BeatmapCharacteristic.hpp"
 #include "GlobalNamespace/BeatLine.hpp"
-#include "GlobalNamespace/TubeBloomPrePassLight.hpp"
 #include "scotland2/shared/modloader.h"
 #include "UnityEngine/Camera.hpp"
+#include "UnityEngine/CanvasGroup.hpp"
 #include "UnityEngine/CameraClearFlags.hpp"
 #include "UnityEngine/Behaviour.hpp"
 #include "UnityEngine/Color.hpp"
@@ -52,12 +59,15 @@
 #include <dlfcn.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cctype>
 #include <chrono>
 #include <string>
 #include <string_view>
 #include <span>
 #include <vector>
+#include <unordered_map>
+#include <unordered_set>
 
 // A small persistent Unity component retries underlay creation/submission in
 // menus, where StandardLevelGameplayManager::Update never runs.
@@ -65,6 +75,25 @@ DECLARE_CLASS_CODEGEN(SeeThroughRuntime, MenuTicker, ::UnityEngine::MonoBehaviou
     DECLARE_INSTANCE_METHOD(void, Update);
 };
 DEFINE_TYPE(SeeThroughRuntime, MenuTicker);
+
+// Main-menu Mods entry. Keep the Solo gameplay toggles separate from the
+// customization sliders so the Solo Mods tab stays uncluttered.
+DECLARE_CLASS_CODEGEN(SeeThroughRuntime, CustomizationViewController, HMUI::ViewController) {
+    DECLARE_OVERRIDE_METHOD_MATCH(void, DidActivate, &HMUI::ViewController::DidActivate,
+                                  bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling);
+};
+DEFINE_TYPE(SeeThroughRuntime, CustomizationViewController);
+
+DECLARE_CLASS_CODEGEN(SeeThroughRuntime, CustomizationFlowCoordinator, HMUI::FlowCoordinator) {
+    DECLARE_INSTANCE_FIELD(SeeThroughRuntime::CustomizationViewController*, customizationView);
+    DECLARE_INSTANCE_METHOD(void, Awake);
+    DECLARE_OVERRIDE_METHOD_MATCH(void, DidActivate, &HMUI::FlowCoordinator::DidActivate,
+                                  bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling);
+    DECLARE_OVERRIDE_METHOD_MATCH(void, BackButtonWasPressed,
+                                  &HMUI::FlowCoordinator::BackButtonWasPressed,
+                                  HMUI::ViewController* topViewController);
+};
+DEFINE_TYPE(SeeThroughRuntime, CustomizationFlowCoordinator);
 
 static modloader::ModInfo modInfo{MOD_ID, VERSION, 0};
 // Stores the ID and version of our mod, and is sent to
@@ -89,23 +118,15 @@ bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
 bool inLevel = false;
 bool inMainMenu = false;
-// Alpha.4: song-finished is NOT scene teardown. Keep the passthrough
-// underlay and cleaned environment intact until OnDestroy/menu recovery.
+// Song finish does not tear down gameplay. Wait for OnDestroy/menu recovery.
 bool songFinishPending = false;
-std::chrono::steady_clock::time_point songFinishStartedAt{};
-int songFinishOverlayTicks = 0;
 // Based exclusively on the *launched* BeatmapKey, never on the selected song
 // or the environment name. Only 90/360 degree modes have their BeatLine
 // visuals suppressed; the BeatLineManager (including HUD rotation) stays live.
-// GridEnvironment alpha.3 lifecycle. The scene ID comes from actual
-// EnvironmentSceneSetupData, not a guessed level ID or an object name.
+// GridEnvironment is identified from its live EnvironmentSceneSetupData.
 bool gridEnvironmentActive = false;
 std::string gridEnvironmentName;
 int gridCubeScanBudget = 0;
-int gridCubeScanNumber = 0;
-int gridCubeLogBudget = 0;
-int gridCubeEnableSuppressed = 0;
-int gridCubeGroupsLeft = 0, gridCubeGroupsRight = 0, gridCubeGroupsFront = 0;
 struct GridCubeRendererState {
   ::UnityW<::UnityEngine::Renderer> renderer;
   bool originallyEnabled;
@@ -114,13 +135,8 @@ std::vector<GridCubeRendererState> gridCubeRenderers;
 bool restoringGridCubeRenderers = false;
 
 bool rotationalBeatmapActive = false;
-int rotationalCharacteristic = -1;
-int beatLineSuppressedUpdates = 0;
-int beatLineSuppressionLogBudget = 4;
 bool bsmlRegistered = false;
 int sceneRefreshPasses = 0;
-int tutorialCleanupLogBudget = 4;
-int tutorialDiagnosticBudget = 8;
 bool passthroughUnsupportedLogged = false;
 bool passthroughInitRequestedLogged = false;
 bool passthroughPendingLogged = false;
@@ -129,25 +145,104 @@ bool passthroughFailedLogged = false;
 bool ovrManagerPassthroughRequested = false;
 bool ovrManagerStateCaptured = false;
 bool originalOvrManagerPassthroughEnabled = false;
-bool ovrManagerTargetLogged = false;
-bool lastOvrManagerTarget = false;
 bool passthroughLayerLifecycleForced = false;
-int passthroughLayerStateLogsRemaining = 8;
-bool ovrManagerLookupLogged = false;
-bool cameraRigLookupLogged = false;
+// Only after a *failed* standard level with no menu yet: defer destroying the
+// OVR overlay until the next destination (restart gameplay vs actual menu)
+// is known. Normal toggles, ordinary exits, and other starts are unchanged.
+bool failedRestartOverlayHoldPending = false;
+// Meta Contextual Boundary API request state. Never suppress until an
+// actual SeeThrough passthrough layer has submitted successfully.
+bool boundarySuppressionDesired = false;
+bool boundarySuppressionConfirmed = true;
+std::chrono::steady_clock::time_point boundaryLastRequest{};
+int boundaryFailureLogBudget = 8;
 int directOverlayCreateAttemptsRemaining = 24;
-int overlayCreateHookLogsRemaining = 8;
-int overlaySubmitHookLogsRemaining = 24;
 int directOverlaySubmitFrameIndex = 0;
-int directOverlaySubmitLogsRemaining = 60;
-bool passthroughStyleLogged = false;
 SeeThroughColor::Settings colorSettings{};
+// Independent Meta passthrough edge highlighting. Keep LUT brightness and
+// contrast editable during tuning; no forced/temporary value overrides.
+bool outlineEffectEnabled = false;
+float outlineRed = 0.04f;
+float outlineGreen = 0.62f;
+float outlineBlue = 0.76f;
+
+// Static RGB outlines and health-reactive red outlines are mutually exclusive.
+// Keep animations ephemeral and never write them into the saved RGB values.
+bool outlineHealthFlashEnabled = false;
+bool outlineDamageFlashActive = false;
+bool outlineCriticalPulseActive = false;
+bool outlineRecoveryFadeActive = false;
+bool outlineDeathRampActive = false;
+bool outlineDeathHoldActive = false;
+float outlineRecoveryFadeFrom = 0.0f;
+float outlineDeathRampFrom = 0.0f;
+std::chrono::steady_clock::time_point outlineDamageFlashStartedAt{};
+std::chrono::steady_clock::time_point outlineCriticalPulseStartedAt{};
+std::chrono::steady_clock::time_point outlineRecoveryFadeStartedAt{};
+std::chrono::steady_clock::time_point outlineDeathRampStartedAt{};
+// ResultsViewController is a menu scene: gameplay state has been destroyed
+// when the failed-results panel becomes active.
+bool failureResultsPending = false;
+bool failureResultsHoldActive = false;
+bool failureResultsFadeActive = false;
+std::chrono::steady_clock::time_point failureResultsFadeStartedAt{};
+constexpr float kFailureResultsFadeSeconds = 0.40f;
+
+void ResetHealthOutlineAnimation() {
+  outlineDamageFlashActive = false;
+  outlineCriticalPulseActive = false;
+  outlineRecoveryFadeActive = false;
+  outlineRecoveryFadeFrom = 0.0f;
+  outlineDeathRampActive = false;
+  outlineDeathHoldActive = false;
+  outlineDeathRampFrom = 0.0f;
+}
+
+void EnforceExclusiveOutlineConfig(char const* context) {
+  // Invalid combinations can be introduced by manually editing the config.
+  // Fail closed: neither option wins. Persist the safe state for next launch.
+  if (!outlineEffectEnabled || !outlineHealthFlashEnabled) return;
+  outlineEffectEnabled = false;
+  outlineHealthFlashEnabled = false;
+  ResetHealthOutlineAnimation();
+  getModConfig().OutlineEffect.SetValue(false);
+  getModConfig().OutlineHealthFlash.SetValue(false);
+  __android_log_print(ANDROID_LOG_WARN, "Transparency",
+      "OUTLINE_CONFIG_CONFLICT source=%s both enabled; reset both OFF", context);
+}
+
 // BSML's scrollable settings container lays out direct children correctly.
  // Nested VerticalLayoutGroups did not reserve height and made all sliders overlap.
  // Keep the individual slider GameObjects as direct rows; only toggle their visibility.
 std::array<::UnityW<::UnityEngine::GameObject>, 3> rgbModeRows{};
 std::array<::UnityW<::UnityEngine::GameObject>, 3> hslModeRows{};
 std::array<::UnityW<::UnityEngine::GameObject>, 3> hsvModeRows{};
+std::array<::UnityW<::UnityEngine::GameObject>, 3> outlineColorRows{};
+::UnityW<::UnityEngine::CanvasGroup> outlineToggleGroup;
+::UnityW<::UnityEngine::CanvasGroup> outlineHealthToggleGroup;
+
+void RefreshOutlineRows() {
+  // The outline RGB settings are separate from the main passthrough RGB mode.
+  // Keep them in the normal scroll layout, but only show them when enabled.
+  for (auto& row : outlineColorRows)
+    if (row) row->SetActive(outlineEffectEnabled);
+}
+
+void RefreshOutlineModeControls() {
+  RefreshOutlineRows();
+  // A CanvasGroup greys out the entire BSML row and blocks its child toggle.
+  // Callback guards below independently enforce the same rule.
+  if (outlineToggleGroup) {
+    outlineToggleGroup->set_alpha(outlineHealthFlashEnabled ? 0.45f : 1.0f);
+    outlineToggleGroup->set_interactable(!outlineHealthFlashEnabled);
+    outlineToggleGroup->set_blocksRaycasts(!outlineHealthFlashEnabled);
+  }
+  if (outlineHealthToggleGroup) {
+    outlineHealthToggleGroup->set_alpha(outlineEffectEnabled ? 0.45f : 1.0f);
+    outlineHealthToggleGroup->set_interactable(!outlineEffectEnabled);
+    outlineHealthToggleGroup->set_blocksRaycasts(!outlineEffectEnabled);
+  }
+}
 
 void RefreshModeGroups() {
   const auto showRows = [](auto& rows, bool visible) {
@@ -169,18 +264,23 @@ std::vector<::UnityW<::UnityEngine::GameObject>> hiddenSceneObjects;
 // Separate from gameplay environment objects: menu cleanup is explicit,
 // reversible, and targets exact tested menu paths (not global Renderer filters).
 std::vector<::UnityW<::UnityEngine::GameObject>> hiddenMenuObjects;
-int menuDiscoveryLogBudget = 36;
-bool menuHierarchyDumped = false;
 ::UnityW<::UnityEngine::GameObject> menuTickerObject;
+// Only this isolated prefab may cross from the menu to gameplay. The source
+// stays part of the vanilla menu, with its version labels fully preserved.
+::UnityW<::UnityEngine::GameObject> gameplayMenuFeetCopy;
+::UnityW<::UnityEngine::Transform> menuFeetSourceTransform;
+::UnityW<::UnityEngine::Transform> menuFeetOriginalParent;
+bool menuFeetSourceReparented = false;
+int menuFeetSearchBudget = 3;
 int menuTickerFrames = 0;
 int menuOverlayRetryFrames = 0;
 int menuOverlayRetryCycles = 0;
-bool menuSceneLoadedLastReported = false;
 struct HudTransformState {
   ::UnityW<::UnityEngine::Transform> transform;
   ::UnityEngine::Vector3 originalPosition;
 };
 std::vector<HudTransformState> modifiedHudTransforms;
+
 int environmentCleanupDelayFrames = 0;
 int ringScanTick = 0;
 // A one-second discovery window begins with the FIRST actual ring scan, not
@@ -200,12 +300,8 @@ bool RingScanWindowOpen() {
          std::chrono::steady_clock::now() - ringScanWindowStart <
              std::chrono::seconds(1);
 }
-int ringScanLogBudget = 12;
-int ringScanPathLogBudget = 10;
 int gameplaySessionId = 0;
 int gameplayFallbackTick = 0;
-int gameplayFallbackLogBudget = 24;
-bool exitTraceActive = false;
 // Nonstandard gameplay installers (Tutorial) can finish EnvironmentSceneSetup
 // while the menu hierarchy is still alive. Defer entering gameplay until it
 // has disappeared for several frames and a standard installer hasn't arrived.
@@ -224,7 +320,8 @@ int alternativeGameplayCleanupAttempts = 0;
 
 bool EffectShouldRun() {
   return (inLevel && gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough()) ||
-         (!inLevel && inMainMenu && menuPassthroughEnabled);
+         (!inLevel && ((inMainMenu && menuPassthroughEnabled) ||
+                       failureResultsHoldActive || failureResultsFadeActive));
 }
 
 // This is published only by SeeThrough's Unity lifecycle thread. It is safe
@@ -251,11 +348,121 @@ void PublishPassthroughForScene(bool enabled) {
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
 
-void ApplyPassthroughVisualStyle() {
-  if (!passthroughLayer) return;
-  // Alpha.5 uses one combined OVR passthrough LUT for RGB/HSL/HSV plus
-  // brightness and contrast. All modes render with full opacity.
+constexpr float kOutlineMissFlashDuration = 0.80f;
+constexpr float kOutlineRecoveryFadeDuration = 0.80f;
+constexpr float kOutlineDeathRampDuration = 0.40f;
+
+// Seamless linear triangle pulse: no return to black while energy is critical.
+// t=0.00: 0.20, t=0.50: 0.65, t=1.00: 0.20, repeating.
+float CriticalPulseRed(double elapsed) {
+  const float t = static_cast<float>(
+      std::fmod(std::max(0.0, elapsed), 1.0));
+  if (t < 0.50f) return 0.20f + 0.45f * (t / 0.50f);
+  return 0.65f - 0.45f * ((t - 0.50f) / 0.50f);
+}
+
+// Calculate the currently visible health red before switching animation
+// modes so recovery can fade from the exact current pulse/flash intensity.
+float EvaluateHealthOutlineRed(std::chrono::steady_clock::time_point now) {
+  // Death is terminal for this gameplay session. It overrides damage flashes,
+  // critical pulse and recovery so the red ramp cannot be interrupted.
+  if (outlineDeathHoldActive) return 1.0f;
+  if (outlineDeathRampActive) {
+    const double elapsed = std::chrono::duration<double>(
+        now - outlineDeathRampStartedAt).count();
+    if (elapsed >= kOutlineDeathRampDuration) {
+      outlineDeathRampActive = false;
+      outlineDeathHoldActive = true;
+      return 1.0f;
+    }
+    const float t = std::clamp(
+        static_cast<float>(elapsed / kOutlineDeathRampDuration), 0.0f, 1.0f);
+    return std::clamp(outlineDeathRampFrom +
+        (1.0f - outlineDeathRampFrom) * t, 0.0f, 1.0f);
+  }
+  float red = 0.0f;
+  if (outlineDamageFlashActive) {
+    const double seconds = std::chrono::duration<double>(
+        now - outlineDamageFlashStartedAt).count();
+    if (seconds < kOutlineMissFlashDuration)
+      red = 1.0f - static_cast<float>(seconds / kOutlineMissFlashDuration);
+    else
+      outlineDamageFlashActive = false;
+  }
+  if (outlineCriticalPulseActive) {
+    const double seconds = std::chrono::duration<double>(
+        now - outlineCriticalPulseStartedAt).count();
+    red = std::max(red, CriticalPulseRed(seconds));
+  }
+  if (outlineRecoveryFadeActive) {
+    const double seconds = std::chrono::duration<double>(
+        now - outlineRecoveryFadeStartedAt).count();
+    if (seconds < kOutlineRecoveryFadeDuration)
+      red = std::max(red, outlineRecoveryFadeFrom *
+          (1.0f - static_cast<float>(seconds / kOutlineRecoveryFadeDuration)));
+    else
+      outlineRecoveryFadeActive = false;
+  }
+  return std::clamp(red, 0.0f, 1.0f);
+}
+
+// Returns true only if the OVR style changed, so the persistent ticker can
+// synchronize dynamic updates without redundant per-frame overlay writes.
+bool ApplyPassthroughVisualStyle() {
+  if (!passthroughLayer) return false;
+
+  // The existing RGB/HSL/HSV, brightness and contrast LUT is independent.
   SeeThroughColor::Apply(passthroughLayer);
+  EnforceExclusiveOutlineConfig("ApplyPassthroughVisualStyle");
+  const auto now = std::chrono::steady_clock::now();
+  const float gameplayRed =
+      (outlineHealthFlashEnabled && inLevel) ? EvaluateHealthOutlineRed(now) : 0.0f;
+  float resultsRed = 0.0f;
+  if (outlineHealthFlashEnabled && !inLevel) {
+    if (failureResultsHoldActive) {
+      resultsRed = 1.0f;
+    } else if (failureResultsFadeActive) {
+      const double elapsed = std::chrono::duration<double>(
+          now - failureResultsFadeStartedAt).count();
+      if (elapsed < kFailureResultsFadeSeconds) {
+        resultsRed = std::clamp(1.0f -
+            static_cast<float>(elapsed / kFailureResultsFadeSeconds), 0.0f, 1.0f);
+      } else {
+        failureResultsFadeActive = false;
+      }
+    }
+  }
+  const float dynamicRed = inLevel ? gameplayRed : resultsRed;
+  const bool dynamicOutlineActive = dynamicRed > 0.0001f ||
+      (outlineHealthFlashEnabled &&
+       ((inLevel && (outlineCriticalPulseActive || outlineDeathRampActive ||
+                     outlineDeathHoldActive)) || failureResultsHoldActive));
+
+  // Exclusive modes: the user's static RGB never mixes with health red.
+  const bool effectiveEnabled = outlineEffectEnabled || dynamicOutlineActive;
+  const float desiredRed = outlineEffectEnabled ? outlineRed : dynamicRed;
+  const float desiredGreen = outlineEffectEnabled ? outlineGreen : 0.0f;
+  const float desiredBlue = outlineEffectEnabled ? outlineBlue : 0.0f;
+  bool styleChanged = false;
+  const bool toggleChanged =
+      passthroughLayer->get_edgeRenderingEnabled() != effectiveEnabled;
+  if (toggleChanged) {
+    passthroughLayer->set_edgeRenderingEnabled(effectiveEnabled);
+    styleChanged = true;
+  }
+  if (effectiveEnabled) {
+    const auto current = passthroughLayer->get_edgeColor();
+    const auto same = [](float a, float b) { return std::abs(a - b) < 0.0001f; };
+    if (!same(current.r, desiredRed) || !same(current.g, desiredGreen) ||
+        !same(current.b, desiredBlue) || !same(current.a, 1.0f)) {
+      passthroughLayer->set_edgeColor(::UnityEngine::Color(
+          desiredRed, desiredGreen, desiredBlue, 1.0f));
+      styleChanged = true;
+    }
+  }
+
+  if (styleChanged) passthroughLayer->SetStyleDirty();
+  return styleChanged;
 }
 
 void LogPassthroughRuntimeState(char const* context) {
@@ -271,63 +478,6 @@ void LogPassthroughRuntimeState(char const* context) {
   PaperLogger.info("{}: supported={}, initialized={}, pending={}, failed={}, state={}", context, supported, initialized, pending, failed, stateValue);
 }
 
-void LogPassthroughLayerState(char const* context, bool force = false) {
-  if (!force) {
-    if (passthroughLayerStateLogsRemaining <= 0) {
-      return;
-    }
-    passthroughLayerStateLogsRemaining--;
-  }
-
-  if (!passthroughLayer) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s: passthroughLayer=null", context);
-    PaperLogger.info("{}: passthroughLayer=null", context);
-    return;
-  }
-
-  auto layerObject = passthroughLayer->get_gameObject();
-  bool layerEnabled = passthroughLayer->get_enabled();
-  bool layerActive = layerObject && layerObject->get_activeInHierarchy();
-  bool layerActiveSelf = layerObject && layerObject->get_activeSelf();
-  bool layerHidden = passthroughLayer->__cordl_internal_get_hidden();
-  bool cameraRigInitialized = passthroughLayer->__cordl_internal_get_cameraRigInitialized();
-  bool hasCameraRig = passthroughLayer->__cordl_internal_get_cameraRig();
-
-  auto overlay = passthroughLayer->__cordl_internal_get_passthroughOverlay();
-  bool hasOverlay = overlay;
-  bool overlayEnabled = false;
-  bool overlayActive = false;
-  bool overlayHidden = false;
-  int32_t overlayLayerId = -1;
-  int32_t overlayType = -1;
-  int32_t overlayShape = -1;
-  int32_t overlayCurrentShape = -1;
-  int32_t overlayCompositionDepth = 0;
-
-  if (overlay) {
-    auto overlayObject = overlay->get_gameObject();
-    overlayEnabled = overlay->get_enabled();
-    overlayActive = overlayObject && overlayObject->get_activeInHierarchy();
-    overlayHidden = overlay->__cordl_internal_get_hidden();
-    overlayLayerId = overlay->get_layerId();
-    overlayType = static_cast<int32_t>(overlay->__cordl_internal_get_currentOverlayType());
-    overlayShape = static_cast<int32_t>(passthroughLayer->get_overlayShape());
-    overlayCurrentShape = static_cast<int32_t>(overlay->__cordl_internal_get_currentOverlayShape());
-    overlayCompositionDepth = overlay->__cordl_internal_get_compositionDepth();
-  }
-
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "%s: layer enabled=%d active=%d activeSelf=%d hidden=%d cameraRig=%d cameraRigInit=%d overlay=%d overlayEnabled=%d overlayActive=%d overlayHidden=%d overlayId=%d "
-                      "overlayType=%d overlayShape=%d overlayCurrentShape=%d overlayDepth=%d",
-                      context, layerEnabled, layerActive, layerActiveSelf, layerHidden, hasCameraRig, cameraRigInitialized, hasOverlay, overlayEnabled, overlayActive, overlayHidden,
-                      overlayLayerId, overlayType, overlayShape, overlayCurrentShape, overlayCompositionDepth);
-  PaperLogger.info(
-      "{}: layer enabled={}, active={}, activeSelf={}, hidden={}, cameraRig={}, cameraRigInit={}, overlay={}, overlayEnabled={}, overlayActive={}, overlayHidden={}, overlayId={}, overlayType={}, "
-      "overlayShape={}, overlayCurrentShape={}, overlayDepth={}",
-      context, layerEnabled, layerActive, layerActiveSelf, layerHidden, hasCameraRig, cameraRigInitialized, hasOverlay, overlayEnabled, overlayActive, overlayHidden, overlayLayerId, overlayType,
-      overlayShape, overlayCurrentShape, overlayCompositionDepth);
-}
-
 ::UnityW<::GlobalNamespace::OVRManager> FindOvrManager() {
   auto manager = ::GlobalNamespace::OVRManager::get_instance();
   if (manager) {
@@ -339,23 +489,11 @@ void LogPassthroughLayerState(char const* context, bool force = false) {
     ::GlobalNamespace::OVRManager::set_instance(manager);
   }
 
-  if (!ovrManagerLookupLogged || manager) {
-    ovrManagerLookupLogged = true;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "OVRManager lookup fallback manager=%d", static_cast<bool>(manager));
-    PaperLogger.info("OVRManager lookup fallback manager={}", static_cast<bool>(manager));
-  }
-
   return manager;
 }
 
 ::UnityW<::GlobalNamespace::OVRCameraRig> FindOvrCameraRig() {
   auto rig = ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::OVRCameraRig*>(true);
-  if (!cameraRigLookupLogged || rig) {
-    cameraRigLookupLogged = true;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "OVRCameraRig lookup rig=%d", static_cast<bool>(rig));
-    PaperLogger.info("OVRCameraRig lookup rig={}", static_cast<bool>(rig));
-  }
-
   return rig;
 }
 
@@ -371,7 +509,6 @@ void AttachCameraRigIfAvailable() {
 
   passthroughLayer->__cordl_internal_set_cameraRig(rig);
   passthroughLayer->__cordl_internal_set_cameraRigInitialized(true);
-  AndroidInfo("Attached OVRCameraRig to passthrough layer.");
   PaperLogger.info("Attached OVRCameraRig to passthrough layer.");
 }
 
@@ -383,100 +520,113 @@ void AttachCameraRigIfAvailable() {
   return passthroughLayer->__cordl_internal_get_passthroughOverlay();
 }
 
-bool IsTransparencyOverlay(::GlobalNamespace::OVROverlay* overlay) {
-  auto currentOverlay = GetPassthroughOverlay();
-  return overlay && currentOverlay && overlay == static_cast<::GlobalNamespace::OVROverlay*>(currentOverlay);
-}
-
 void TryCreateOverlayLayerDirectly(char const* context) {
-  if (directOverlayCreateAttemptsRemaining <= 0) {
-    return;
-  }
-
+  if (directOverlayCreateAttemptsRemaining <= 0) return;
   if (!passthroughLayer) {
-    directOverlayCreateAttemptsRemaining--;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer skipped from %s: passthroughLayer=null attemptsLeft=%d", context,
-                        directOverlayCreateAttemptsRemaining);
+    --directOverlayCreateAttemptsRemaining;
     return;
   }
-
   auto overlay = GetPassthroughOverlay();
   if (!overlay) {
-    directOverlayCreateAttemptsRemaining--;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer skipped from %s: overlay=null attemptsLeft=%d", context, directOverlayCreateAttemptsRemaining);
+    --directOverlayCreateAttemptsRemaining;
     return;
   }
-
-  int32_t beforeLayerId = overlay->get_layerId();
-  if (beforeLayerId != 0) {
+  if (overlay->get_layerId() != 0) {
     directOverlayCreateAttemptsRemaining = 0;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer skipped from %s: existingLayerId=%d", context, beforeLayerId);
     return;
   }
 
-  directOverlayCreateAttemptsRemaining--;
-  auto shape = ::GlobalNamespace::OVRPlugin_OverlayShape::ReconstructionPassthrough;
-  auto size = ::GlobalNamespace::OVRPlugin_Sizei(0, 0);
-  int32_t flags = static_cast<int32_t>(::GlobalNamespace::OVRPlugin_LayerFlags::NoAllocation);
-
+  --directOverlayCreateAttemptsRemaining;
+  const auto shape = ::GlobalNamespace::OVRPlugin_OverlayShape::ReconstructionPassthrough;
+  const auto size = ::GlobalNamespace::OVRPlugin_Sizei(0, 0);
+  const int flags = static_cast<int>(::GlobalNamespace::OVRPlugin_LayerFlags::NoAllocation);
   try {
     overlay->InitOVROverlay();
-    bool created = overlay->CreateLayer(1, 1, ::GlobalNamespace::OVRPlugin_EyeTextureFormat::Default, flags, size, shape);
-    int32_t afterLayerId = overlay->get_layerId();
-
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer from %s result=%d beforeId=%d afterId=%d flags=%d shape=%d attemptsLeft=%d", context,
-                        created, beforeLayerId, afterLayerId, flags, static_cast<int32_t>(shape), directOverlayCreateAttemptsRemaining);
-    PaperLogger.info("direct OVROverlay CreateLayer from {} result={}, beforeId={}, afterId={}, flags={}, shape={}, attemptsLeft={}", context, created, beforeLayerId, afterLayerId,
-                     flags, static_cast<int32_t>(shape), directOverlayCreateAttemptsRemaining);
-
+    const bool created = overlay->CreateLayer(
+        1, 1, ::GlobalNamespace::OVRPlugin_EyeTextureFormat::Default,
+        flags, size, shape);
+    if (!created && directOverlayCreateAttemptsRemaining == 0)
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "Passthrough overlay creation exhausted retries (%s)", context);
     overlay->set_enabled(true);
     overlay->__cordl_internal_set_hidden(false);
   } catch (...) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer from %s threw; attemptsLeft=%d", context, directOverlayCreateAttemptsRemaining);
-    PaperLogger.warn("direct OVROverlay CreateLayer from {} threw; attemptsLeft={}", context, directOverlayCreateAttemptsRemaining);
+    if (directOverlayCreateAttemptsRemaining == 0)
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "Passthrough overlay creation threw (%s)", context);
+  }
+}
+
+void RequestBoundarySuppression(bool suppress, char const* context) {
+  const bool stateChanged = boundarySuppressionDesired != suppress;
+  if (stateChanged) {
+    boundarySuppressionDesired = suppress;
+    boundarySuppressionConfirmed = false;
+  }
+
+  // Most calls are from the overlay's per-frame submit. Fast-path them
+  // before looking up any Unity objects (a manager search may traverse a
+  // large scene and would undo the level-load performance improvements).
+  if (boundarySuppressionConfirmed) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!stateChanged && now - boundaryLastRequest < std::chrono::seconds(1))
+    return;
+  boundaryLastRequest = now;
+
+  // Keep OVRManager's requested state consistent with its passthrough layer.
+  // On some Beat Saber Quest scenes OVRManager.instance is absent, so this
+  // field alone is not sufficient: also use the underlying OVRPlugin API.
+  auto manager = FindOvrManager();
+  if (manager) {
+    manager->__cordl_internal_set_shouldBoundaryVisibilityBeSuppressed(suppress);
+  }
+
+  try {
+    auto result = ::GlobalNamespace::OVRPlugin::RequestBoundaryVisibility(
+        suppress ? ::GlobalNamespace::OVRPlugin_BoundaryVisibility::Suppressed
+                 : ::GlobalNamespace::OVRPlugin_BoundaryVisibility::NotSuppressed);
+    const int code = static_cast<int>(result);
+    boundarySuppressionConfirmed = code == 0;
+    if (stateChanged || boundarySuppressionConfirmed || boundaryFailureLogBudget-- > 0) {
+      __android_log_print(boundarySuppressionConfirmed ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+                          "Transparency",
+                          "BOUNDARY_REQUEST source=%s suppressed=%d result=%d manager=%d systemSuppressed=%d",
+                          context, suppress, code, static_cast<bool>(manager),
+                          manager ? static_cast<int>(manager->get_isBoundaryVisibilitySuppressed()) : -1);
+    }
+  } catch (...) {
+    if (boundaryFailureLogBudget-- > 0) {
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "BOUNDARY_REQUEST exception source=%s suppressed=%d",
+                          context, suppress);
+    }
   }
 }
 
 void SubmitOverlayLayerDirectly(char const* context) {
-  if (!EffectShouldRun() || !passthroughLayer) {
-    return;
-  }
-
+  if (!EffectShouldRun() || !passthroughLayer) return;
   auto overlay = GetPassthroughOverlay();
-  if (!overlay) {
-    return;
-  }
-
-  int32_t layerId = overlay->get_layerId();
-  if (layerId == 0) {
-    return;
-  }
-
+  if (!overlay || overlay->get_layerId() == 0) return;
   try {
     overlay->set_enabled(true);
     overlay->__cordl_internal_set_hidden(false);
-
-    auto pose = ::GlobalNamespace::OVRPose::get_identity();
-    auto scale = ::UnityEngine::Vector3(1.0f, 1.0f, 1.0f);
-    bool noDepthBufferTesting = overlay->__cordl_internal_get_noDepthBufferTesting();
-    int32_t frameIndex = directOverlaySubmitFrameIndex++;
-    bool submitted = overlay->SubmitLayer(false, false, noDepthBufferTesting, pose, scale, frameIndex);
-
-    if (directOverlaySubmitLogsRemaining > 0) {
-      directOverlaySubmitLogsRemaining--;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "direct OVROverlay SubmitLayer from %s result=%d layerId=%d noDepth=%d frame=%d logsLeft=%d", context, submitted, layerId,
-                          noDepthBufferTesting, frameIndex, directOverlaySubmitLogsRemaining);
-      PaperLogger.info("direct OVROverlay SubmitLayer from {} result={}, layerId={}, noDepth={}, frame={}, logsLeft={}", context, submitted, layerId, noDepthBufferTesting,
-                       frameIndex, directOverlaySubmitLogsRemaining);
-    }
+    const auto pose = ::GlobalNamespace::OVRPose::get_identity();
+    const auto scale = ::UnityEngine::Vector3(1.0f, 1.0f, 1.0f);
+    const bool noDepthBufferTesting = overlay->__cordl_internal_get_noDepthBufferTesting();
+    const int frameIndex = directOverlaySubmitFrameIndex++;
+    const bool submitted = overlay->SubmitLayer(
+        false, false, noDepthBufferTesting, pose, scale, frameIndex);
+    // Never suppress the Quest boundary unless the underlay really submitted.
+    if (submitted && passthroughLayer->get_enabled() &&
+        passthroughLayer->get_gameObject() &&
+        passthroughLayer->get_gameObject()->get_activeInHierarchy() &&
+        !passthroughLayer->__cordl_internal_get_hidden())
+      RequestBoundarySuppression(true, context);
   } catch (...) {
-    if (directOverlaySubmitLogsRemaining > 0) {
-      directOverlaySubmitLogsRemaining--;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay SubmitLayer from %s threw; layerId=%d logsLeft=%d", context, layerId,
-                          directOverlaySubmitLogsRemaining);
-      PaperLogger.warn("direct OVROverlay SubmitLayer from {} threw; layerId={}, logsLeft={}", context, layerId, directOverlaySubmitLogsRemaining);
-    }
+    static int warningBudget = 3;
+    if (warningBudget-- > 0)
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "Passthrough overlay submission threw (%s)", context);
   }
 }
 
@@ -492,6 +642,42 @@ std::string ObjectName(::UnityEngine::Object* object) {
     return {};
   }
   return ToStdString(object->get_name());
+}
+
+// One-shot scene-transition audit for suspected orphaned Meta passthrough
+// overlays. Includes inactive components and separates tracked vs stray
+// passthrough overlays; never called from the per-frame render/ticker paths.
+void AuditPassthroughOverlays(char const* stage) {
+  auto overlays = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::OVROverlay*>(true);
+  auto tracked = GetPassthroughOverlay();
+  auto* trackedRaw = tracked ? static_cast<::GlobalNamespace::OVROverlay*>(tracked) : nullptr;
+  int total = 0;
+  int passthroughCount = 0;
+  int trackedCount = 0;
+  int strayCount = 0;
+  int strayExampleId = 0;
+  for (auto overlay : overlays) {
+    if (!overlay) continue;
+    ++total;
+    auto go = overlay->get_gameObject();
+    const bool passthroughByName = go &&
+        ToLower(ObjectName(go)).find("passthrough") != std::string::npos;
+    const bool passthroughByShape = ::GlobalNamespace::OVROverlay::IsPassthroughShape(
+        overlay->__cordl_internal_get_currentOverlayShape());
+    if (!passthroughByName && !passthroughByShape &&
+        static_cast<::GlobalNamespace::OVROverlay*>(overlay) != trackedRaw) continue;
+    ++passthroughCount;
+    if (static_cast<::GlobalNamespace::OVROverlay*>(overlay) == trackedRaw) {
+      ++trackedCount;
+    } else {
+      ++strayCount;
+      if (strayExampleId == 0) strayExampleId = overlay->GetInstanceID();
+    }
+  }
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+      "OVR_OVERLAY_AUDIT stage=%s session=%d total=%d passthrough=%d tracked=%d stray=%d exampleStrayId=%d",
+      stage, gameplaySessionId, total, passthroughCount, trackedCount,
+      strayCount, strayExampleId);
 }
 
 bool ReadEnabledConfig() {
@@ -596,14 +782,6 @@ bool IsHudRootName(std::string_view name) {
   return ToLower(std::string(name)).find("hud") != std::string::npos;
 }
 
-bool ContainsHudAncestor(::UnityEngine::Transform* candidate, ::UnityEngine::Transform* hud) {
-  for (int i = 0; candidate && i < 32; ++i) {
-    if (candidate == hud) return true;
-    candidate = candidate->get_parent();
-  }
-  return false;
-}
-
 // Campaign HUDs aren't always direct children of Environment. Preserve any
 // direct environment branch containing HUD/UI descendants, not just children
 // whose OWN name contains "HUD". Otherwise hiding a container also hides
@@ -618,17 +796,6 @@ bool IsGameplayUIName(std::string_view name) {
          lower.find("energypanel") != std::string::npos ||
          lower.find("combopanel") != std::string::npos ||
          lower == "ui" || lower == "uiroot";
-}
-
-template <class Transforms>
-bool ContainsGameplayUI(::UnityEngine::Transform* branch, Transforms const& transforms) {
-  if (!branch) return false;
-  if (IsGameplayUIName(ObjectName(branch))) return true;
-  for (auto item : transforms) {
-    if (!item || !IsGameplayUIName(ObjectName(item))) continue;
-    if (ContainsHudAncestor(item, branch)) return true;
-  }
-  return false;
 }
 
 bool AlreadyModifiedHudTransform(::UnityEngine::Transform* transform) {
@@ -658,35 +825,17 @@ void RestoreHudLayout() {
 // rings at GameCore, but Quest may reparent or spawn them after level startup.
 // Never disable TrackLaneRingsManager or any arbitrary GameCore renderers.
 void HideGameplayTrackLaneRings() {
-  if (!inLevel || !gameplayPassthroughEnabled || !RingScanWindowOpen()) return;
+  if (!inLevel || !EffectShouldRun() || !RingScanWindowOpen()) return;
   if (!ringScanWindowStarted) {
     ringScanWindowStart = std::chrono::steady_clock::now();
     ringScanWindowStarted = true;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TRACK_RING_WINDOW first scan started session=%d", gameplaySessionId);
   }
+
   auto rings = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TrackLaneRing*>(true);
-  int detected = 0;
-  int active = 0;
-  int hidden = 0;
   for (auto ring : rings) {
     if (!ring) continue;
-    ++detected;
     auto go = ring->get_gameObject();
-    if (!go) continue;
-    auto tr = go->get_transform();
-    if (ringScanPathLogBudget > 0 && tr) {
-      --ringScanPathLogBudget;
-      auto parent = tr->get_parent();
-      const std::string name = ObjectName(go);
-      const std::string parentName = ObjectName(parent);
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "TRACK_RING path=%s/%s activeSelf=%d activeHierarchy=%d",
-                          parentName.c_str(), name.c_str(), go->get_activeSelf(),
-                          go->get_activeInHierarchy());
-    }
-    if (!go->get_activeSelf()) continue;
-    ++active;
+    if (!go || !go->get_activeSelf()) continue;
     bool tracked = false;
     for (auto existing : hiddenSceneObjects) {
       if (existing && existing.operator->() == static_cast<::UnityEngine::GameObject*>(go)) {
@@ -696,30 +845,11 @@ void HideGameplayTrackLaneRings() {
     }
     if (!tracked) hiddenSceneObjects.push_back(go);
     go->SetActive(false);
-    ++hidden;
-  }
-  if (hidden || ringScanLogBudget > 0) {
-    if (ringScanLogBudget > 0) --ringScanLogBudget;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TRACK_RING_SCAN detected=%d active=%d hidden=%d tick=%d",
-                        detected, active, hidden, ringScanTick);
   }
 }
 
-// Alpha.3 preserves all GridEnvironment GameObjects, animation/event/FloatFX
-// controllers. Suppress the MeshRenderers and TubeBloomPrePassLight colors.
-// Exact root names are verified against EnvInfo 0.12.8.
-//
-// Searches are bounded to three setup passes per scene load, never per-frame.
-std::string GridCubePath(::UnityEngine::Transform* item) {
-  std::string path;
-  for (int depth = 0; item && depth < 12; ++depth, item = item->get_parent()) {
-    auto name = ObjectName(item);
-    path = name + (path.empty() ? "" : "/" + path);
-  }
-  return path;
-}
-
+// Preserve GridEnvironment objects and controllers; hide only targeted renderers
+// and TubeBloomPrePassLight visuals during a bounded level-entry scan.
 // EnvInfo 0.12.8: six direct children of GridEnvironment/Environment,
 // at sibling indices 25-30. Only these exact roots are suppressed.
 enum class GridCubeSide { None, Left, Right, Front };
@@ -750,25 +880,14 @@ bool IsTrackedGridCubeRenderer(::UnityEngine::Renderer* renderer) {
   return false;
 }
 
-void ClearGridCubeRendererReferences(char const* reason) {
-  // Called only after the old scene has unloaded / during replacement.
-  // Never access a Unity object that might have been destroyed by unloading.
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "GRID_CUBE reset refs reason=%s tracked=%zu blockedEnable=%d",
-                      reason, gridCubeRenderers.size(), gridCubeEnableSuppressed);
+void ClearGridCubeRendererReferences() {
+  // Discard stale references when the previous scene may have been destroyed.
   gridCubeRenderers.clear();
-  gridCubeScanNumber = 0;
   gridCubeScanBudget = 3;
-  gridCubeLogBudget = 60;
-  gridCubeEnableSuppressed = 0;
-  gridCubeGroupsLeft = gridCubeGroupsRight = gridCubeGroupsFront = 0;
 }
 
 void RestoreGridCubeVisuals(bool sceneAlreadyUnloaded) {
   if (gridCubeRenderers.empty()) return;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "GRID_CUBE restore tracked=%zu sceneUnloaded=%d blockedEnable=%d",
-                      gridCubeRenderers.size(), sceneAlreadyUnloaded, gridCubeEnableSuppressed);
   if (!sceneAlreadyUnloaded) {
     restoringGridCubeRenderers = true;
     for (auto& entry : gridCubeRenderers)
@@ -805,232 +924,197 @@ void HideGridCubeVisuals() {
   if (!inLevel || !gridEnvironmentActive || !EffectShouldRun() ||
       gridCubeScanBudget <= 0) return;
   --gridCubeScanBudget;
-  ++gridCubeScanNumber;
-  int bloomSuppressed = SuppressGridCubeBloom();
-  int discovered = 0, newlyTracked = 0, newlyDisabled = 0;
-
-  // Diagnostic paths for GRID-01. We log the actual scene objects rather
-  // than assuming that the variant names end in TP.
-  if (gridCubeScanNumber == 1) {
-    auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
-    for (auto item : transforms) {
-      if (!item || gridCubeLogBudget <= 0) continue;
-      const auto name = ToLower(ObjectName(item));
-      if (name.find("cube") == std::string::npos) continue;
-      --gridCubeLogBudget;
-      const std::string path = GridCubePath(item);
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "GRID_CUBE_PROBE path=%s active=%d",
-                          path.c_str(), item->get_gameObject()->get_activeInHierarchy());
-    }
-  }
+  SuppressGridCubeBloom();
 
   auto renderers = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Renderer*>(true);
   for (auto renderer : renderers) {
-    if (!renderer) continue;
-    auto go = renderer->get_gameObject();
-    if (!go) continue;
-    auto transform = go->get_transform();
-    const auto side = GridCubeGroupSide(transform);
-    if (side == GridCubeSide::None) continue;
-    ++discovered;
+    if (!renderer || GridCubeGroupSide(renderer->get_transform()) == GridCubeSide::None)
+      continue;
     if (IsTrackedGridCubeRenderer(renderer)) continue;
     gridCubeRenderers.push_back({renderer, renderer->get_enabled()});
-    ++newlyTracked;
-    if (side == GridCubeSide::Left) ++gridCubeGroupsLeft;
-    if (side == GridCubeSide::Right) ++gridCubeGroupsRight;
-    if (side == GridCubeSide::Front) ++gridCubeGroupsFront;
-    if (renderer->get_enabled()) {
-      renderer->set_enabled(false);
-      ++newlyDisabled;
-    }
-    if (gridCubeLogBudget > 0) {
-      --gridCubeLogBudget;
-      const std::string path = GridCubePath(transform);
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "GRID_CUBE_VISUAL side=%d path=%s originalEnabled=%d",
-                          static_cast<int>(side), path.c_str(),
-                          gridCubeRenderers.back().originallyEnabled);
-    }
+    if (renderer->get_enabled()) renderer->set_enabled(false);
   }
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "GRID_CUBE_SCAN pass=%d discovered=%d newlyTracked=%d newlyDisabled=%d bloomSuppressed=%d total=%zu left=%d right=%d front=%d remaining=%d",
-                      gridCubeScanNumber, discovered, newlyTracked, newlyDisabled, bloomSuppressed,
-                      gridCubeRenderers.size(), gridCubeGroupsLeft, gridCubeGroupsRight,
-                      gridCubeGroupsFront, gridCubeScanBudget);
 }
-
-// End of GridEnvironment alpha.3 renderer lifecycle.
 
 // The Environment child containing a GameHUD is the scene's actual environment
 // root in EnvInfo. This deliberately avoids manipulating unrelated gameplay
 // hierarchy objects or every GameObject named Environment globally.
+
 void ApplyEnvironmentAndHudLayout() {
-  auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
-  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
-    int namedEnvironment = 0, namedFloor = 0, namedTutorial = 0;
-    for (auto tr : transforms) {
-      if (!tr) continue;
-      const auto name = ObjectName(tr);
-      if (name == "Environment") ++namedEnvironment;
-      if (name == "Floor") ++namedFloor;
-      if (name == "TutorialEnvironment") ++namedTutorial;
+  using Transform = ::UnityEngine::Transform;
+  auto transforms = ::UnityEngine::Object::FindObjectsOfType<Transform*>(true);
+
+  // One hierarchy snapshot per cleanup. The old implementation searched every
+  // Transform for every HUD descendant and again for every environment child.
+  // That O(N^2) work caused large hitches during Solo and Party level entry.
+  std::unordered_map<Transform*, std::vector<Transform*>> children;
+  std::unordered_map<Transform*, std::string> names;
+  std::unordered_set<Transform*> uiContainingBranches;
+  std::vector<Transform*> hudCandidates;
+  std::vector<Transform*> environmentRoots;
+  children.reserve(transforms.size());
+  names.reserve(transforms.size());
+
+  for (auto transform : transforms) {
+    if (!transform) continue;
+    const auto name = ObjectName(transform);
+    names.emplace(transform, name);
+    children[transform->get_parent()].push_back(transform);
+    if (IsHudRootName(name)) hudCandidates.push_back(transform);
+    if (name == "Environment") environmentRoots.push_back(transform);
+    if (IsGameplayUIName(name)) {
+      // Equivalent to ContainsGameplayUI(), but mark each ancestor once rather
+      // than scanning the complete scene for each environment branch.
+      auto ancestor = transform;
+      for (int depth = 0; ancestor && depth < 32; ++depth) {
+        uiContainingBranches.insert(ancestor);
+        ancestor = ancestor->get_parent();
+      }
     }
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TUTORIAL_DIAG scan transforms=%zu environmentRoots=%d floorObjects=%d tutorialRoots=%d",
-                        transforms.size(), namedEnvironment, namedFloor, namedTutorial);
   }
+
+  const auto nameOf = [&names](Transform* transform) -> std::string const& {
+    static const std::string empty;
+    if (!transform) return empty;
+    auto it = names.find(transform);
+    return it == names.end() ? empty : it->second;
+  };
+  const auto childrenOf = [&children](Transform* parent) -> std::vector<Transform*> const& {
+    static const std::vector<Transform*> empty;
+    auto it = children.find(parent);
+    return it == children.end() ? empty : it->second;
+  };
+
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
-  for (auto candidate : transforms) {
-    if (!candidate || !IsHudRootName(ObjectName(candidate))) continue;
-    // Find the nearest Environment ancestor. Campaign can nest its HUD inside
-    // another container instead of placing it directly under Environment.
-    // Only process the outermost HUD root to avoid moving its nested HUD twice.
+  for (auto candidate : hudCandidates) {
     auto environment = candidate->get_parent();
     bool nestedWithinAnotherHud = false;
     for (int depth = 0; environment && depth < 20 &&
-                         ObjectName(environment) != "Environment"; ++depth) {
-      if (IsHudRootName(ObjectName(environment))) nestedWithinAnotherHud = true;
+                         nameOf(environment) != "Environment"; ++depth) {
+      if (IsHudRootName(nameOf(environment))) nestedWithinAnotherHud = true;
       environment = environment->get_parent();
     }
     if (!environment || nestedWithinAnotherHud) continue;
-    hudRoots++;
+    ++hudRoots;
 
-    // Glass Desert is a 360-degree environment with a unique FlyingGameHUD.
-    // Its positioning is intentionally exempt from Linkin Park's flat HUD
-    // layout. EnvInfo 0.12.8 identifies FlyingGameHUD only in Glass Desert.
-    const bool isGlassDesertHud = ObjectName(candidate) == "FlyingGameHUD";
-    if (!isGlassDesertHud) {
-      MoveHudPart(candidate, {0.0f, 0.0f, 0.0f});
-      for (auto item : transforms) {
-        if (!item || item == candidate || !ContainsHudAncestor(item, candidate)) continue;
+    // Every HUD root is at the origin, including FlyingGameHUD. Preserve its
+    // scene-specific child layout, which handles 90/360-degree HUD rotation.
+    MoveHudPart(candidate, {0.0f, 0.0f, 0.0f});
+    if (nameOf(candidate) != "FlyingGameHUD") {
+
+      // Visit only this HUD subtree, not every Transform in the scene.
+      std::vector<Transform*> pending;
+      for (auto child : childrenOf(candidate)) pending.push_back(child);
+      while (!pending.empty()) {
+        auto item = pending.back();
+        pending.pop_back();
+        const auto& name = nameOf(item);
         ::UnityEngine::Vector3 pos;
-        if (ObjectName(item).find("GameHUD") != std::string::npos) {
+        if (name.find("GameHUD") != std::string::npos) {
           MoveHudPart(item, {0.0f, 0.0f, 0.0f});
-          continue;
+        } else if (LinkinParkPositionForHudPart(name, pos)) {
+          MoveHudPart(item, pos);
+          ++hudParts;
         }
-        if (!LinkinParkPositionForHudPart(ObjectName(item), pos)) continue;
-        MoveHudPart(item, pos);
-        hudParts++;
+        for (auto child : childrenOf(item)) pending.push_back(child);
       }
     }
 
-    for (auto child : transforms) {
-      if (!child || child->get_parent() != environment) continue;
+    // Hide decorative BG and Top panel elements using reversible gameplay
+    // cleanup. Leave the rest of the HUD UI, including text and controls, intact.
+    int hiddenHudBackgrounds = 0;
+    std::vector<Transform*> backgroundStack{candidate};
+    while (!backgroundStack.empty()) {
+      auto item = backgroundStack.back();
+      backgroundStack.pop_back();
+      const auto& itemName = nameOf(item);
+      if (itemName == "BG" || itemName == "Top") {
+        const auto& parentName = nameOf(item->get_parent());
+        if (parentName == "EnergyPanel" || parentName == "LeftPanel" ||
+            parentName == "RightPanel") {
+          auto backgroundObject = item->get_gameObject();
+          if (backgroundObject && backgroundObject->get_activeSelf()) {
+            hiddenSceneObjects.push_back(backgroundObject);
+            backgroundObject->SetActive(false);
+            ++hiddenHudBackgrounds;
+            ++objectsHidden;
+          }
+        }
+      }
+      for (auto child : childrenOf(item)) backgroundStack.push_back(child);
+    }
+    if (hiddenHudBackgrounds) {
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                          "HUD_BG_TOP hidden=%d scene=%s",
+                          hiddenHudBackgrounds, gridEnvironmentName.c_str());
+    }
+
+    static constexpr std::array<std::string_view, 6> keep = {
+        "SceneSetup", "DecoratorContext", "LightWithIdManager",
+        "FakeMirrorSettings", "FakeMirrorObjectsInstaller", "ShaderWarmup"};
+    for (auto child : childrenOf(environment)) {
       if (child == candidate) continue;
-      const auto name = ObjectName(child);
-      // Preserve game initialization/DI infrastructure. LightWithIdManager
-      // remains alive because gameplay event callbacks may depend on it.
-      // We disable actual lighting and its visual effect objects, not its registry.
-      static constexpr std::array<std::string_view, 6> keep = {
-          "SceneSetup", "DecoratorContext", "LightWithIdManager",
-          "FakeMirrorSettings", "FakeMirrorObjectsInstaller", "ShaderWarmup"};
-      if (std::find(keep.begin(), keep.end(), name) != keep.end() ||
-          ContainsGameplayUI(child, transforms)) {
-        // Preserve nested Campaign HUD/score panels and their parent branches.
+      const auto& name = nameOf(child);
+      if (std::find(keep.begin(), keep.end(), std::string_view(name)) != keep.end() ||
+          uiContainingBranches.count(child) != 0) {
         continue;
       }
       auto gameObject = child->get_gameObject();
       if (!gameObject || !gameObject->get_activeSelf()) continue;
       gameObject->SetActive(false);
       hiddenSceneObjects.push_back(gameObject);
-      objectsHidden++;
+      ++objectsHidden;
     }
   }
-  // Tutorial has no usual GameHUD under Environment, so the generic
-  // cleanup above never reaches its decorative branches. The previous
-  // fallback required FIVE specific direct children (including SceneSetup),
-  // making a small Quest hierarchy difference skip all tutorial scenery.
-  // Identify the scene via EnvironmentSceneSetupData instead, then confirm
-  // the distinctive Floor child. A three-marker fallback supports builds
-  // where this scene's serialized ID isn't available during the first pass.
+
+  // The built-in tutorial has no ordinary Environment/GameHUD relationship.
+  // Preserve its interactive/mirror branches, hiding only tested decorations.
   const bool tutorialByScene = gridEnvironmentName == "TutorialEnvironment";
-  for (auto tutorialRoot : transforms) {
-    if (!tutorialRoot || ObjectName(tutorialRoot) != "Environment") continue;
+  for (auto tutorialRoot : environmentRoots) {
     bool hasBackColumns = false, hasFloor = false, hasPlayersPlace = false;
-    ::UnityEngine::Transform* floorTransform = nullptr;
-    int childCount = 0;
-    for (auto child : transforms) {
-      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
-      ++childCount;
-      const auto name = ObjectName(child);
+    Transform* floorTransform = nullptr;
+    const auto& directChildren = childrenOf(tutorialRoot);
+    for (auto child : directChildren) {
+      const auto& name = nameOf(child);
       if (name == "BackColumns") hasBackColumns = true;
       else if (name == "Floor") { hasFloor = true; floorTransform = child; }
       else if (name == "PlayersPlace") hasPlayersPlace = true;
     }
     const bool tutorialByHierarchy = hasFloor && hasBackColumns && hasPlayersPlace;
-    // Never touch a generic Environment root, or menu scenery, simply
-    // because it has a Floor. Require the real tutorial scene OR its uniquely
-    // matching hierarchy; in both cases the Floor must be a direct child.
-    if (!hasFloor || (!tutorialByScene && !tutorialByHierarchy)) {
-      if (tutorialByScene && tutorialCleanupLogBudget > 0) {
-        --tutorialCleanupLogBudget;
-        __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                            "TUTORIAL_CLEANUP_PROBE skipped root children=%d floor=%d backColumns=%d playersPlace=%d scene=%s",
-                            childCount, hasFloor, hasBackColumns, hasPlayersPlace,
-                            gridEnvironmentName.c_str());
-      }
-      continue;
-    }
-    int tutorialHidden = 0;
-    int tutorialPreserved = 0;
+    if (!hasFloor || (!tutorialByScene && !tutorialByHierarchy)) continue;
     static constexpr std::array<std::string_view, 9> tutorialKeep = {
         "SceneSetup", "DecoratorContext", "Floor", "LightWithIdManager",
         "FakeMirrorSettings", "BakedReflectionProbeInstaller",
         "FakeMirrorObjectsInstaller", "SmallTrackLaneRings", "PlayersPlace"};
-    for (auto child : transforms) {
-      if (!child || static_cast<::UnityEngine::Transform*>(child->get_parent()) != tutorialRoot) continue;
-      const auto name = ObjectName(child);
-      if (std::find(tutorialKeep.begin(), tutorialKeep.end(), name) != tutorialKeep.end() ||
-          ContainsGameplayUI(child, transforms)) {
-        ++tutorialPreserved;
-        continue; // Keep HUD, tutorial interaction, mirror and game infrastructure.
-      }
+    for (auto child : directChildren) {
+      const auto& name = nameOf(child);
+      if (std::find(tutorialKeep.begin(), tutorialKeep.end(), std::string_view(name)) != tutorialKeep.end() ||
+          uiContainingBranches.count(child) != 0) continue;
       auto go = child->get_gameObject();
       if (!go || !go->get_activeSelf()) continue;
       hiddenSceneObjects.push_back(go);
       go->SetActive(false);
-      ++tutorialHidden;
-      if (tutorialCleanupLogBudget > 0)
-        __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                            "TUTORIAL_CLEANUP_HIDE object=%s", name.c_str());
+
     }
-    // Floor contains tutorial TrackMirror / TrackMirrorSetDepth, which must
-    // remain alive. Hide only the separate decorative Construction visual.
     if (floorTransform) {
-      for (auto floorChild : transforms) {
-        if (!floorChild ||
-            static_cast<::UnityEngine::Transform*>(floorChild->get_parent()) != floorTransform ||
-            ObjectName(floorChild) != "Construction") continue;
+      for (auto floorChild : childrenOf(floorTransform)) {
+        if (nameOf(floorChild) != "Construction") continue;
         auto go = floorChild->get_gameObject();
         if (go && go->get_activeSelf()) {
           hiddenSceneObjects.push_back(go);
           go->SetActive(false);
-          ++tutorialHidden;
         }
       }
     }
-    if (tutorialCleanupLogBudget > 0) {
-      --tutorialCleanupLogBudget;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "TUTORIAL_CLEANUP scene=%s byScene=%d byHierarchy=%d hidden=%d preserved=%d children=%d floor=mirror-only",
-                          gridEnvironmentName.c_str(), tutorialByScene,
-                          tutorialByHierarchy, tutorialHidden, tutorialPreserved, childCount);
-    }
-    // Only one tutorial Environment root should ever be cleaned in a pass.
     break;
   }
-  // Keep all FloatFX / light controller GameObjects alive. Only renderers
-  // and the laser TubeBloomPrePassLight visual outputs are suppressed.
   HideGridCubeVisuals();
-  // Component-based discovery also covers instantiated rings that are no longer
-  // direct children of GameCore or do not preserve their original clone names.
   HideGameplayTrackLaneRings();
+
   if (!hudRoots) {
     static int missingHudRootWarnings = 3;
-    if (missingHudRootWarnings-- > 0) {
+    if (missingHudRootWarnings-- > 0)
       PaperLogger.warn("No Environment HUD root located; scene objects were not deactivated in this pass (no legacy renderer fallback).");
-    }
   }
   if ((hudRoots || objectsHidden) && (objectsHidden || hudParts)) {
     PaperLogger.info("Environment cleanup: HUD roots={}, positioned={}, deactivated top-level objects={}",
@@ -1101,76 +1185,151 @@ bool IsTestedMenuCleanupPath(std::string_view path) {
   return std::find(targets.begin(), targets.end(), path) != targets.end();
 }
 
-// Diagnostic only: capture active Quest menu geometry *before* hiding the
-// tested decoration objects. Never scan from a GL render hook.
-std::string MenuShortPath(::UnityEngine::Transform* item) {
-  std::string path;
-  for (int depth = 0; item && depth < 7; ++depth, item = item->get_parent()) {
-    std::string name = ObjectName(item);
-    path = path.empty() ? name : name + "/" + path;
-  }
-  return path;
-}
-
-void DumpMenuGeometryOnce() {
-  if (menuHierarchyDumped || inLevel || !inMainMenu || !menuPassthroughEnabled) return;
-  menuHierarchyDumped = true;
-
-  auto renderers = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Renderer*>(true);
-  int total = 0, likelyTotal = 0, likelyPrinted = 0, otherPrinted = 0;
-  // Two passes keep relevant-looking menu objects first, even if the scene
-  // contains a large number of unrelated renderer components.
-  for (int pass = 0; pass < 2; ++pass) {
-    for (auto renderer : renderers) {
-      if (!renderer || !renderer->get_enabled()) continue;
-      auto go = renderer->get_gameObject();
-      if (!go || !go->get_activeInHierarchy()) continue;
-      auto tr = go->get_transform();
-      if (!tr || IsProtectedMenuHierarchy(tr)) continue;
-
-      const std::string path = MenuShortPath(tr);
-      const std::string lower = ToLower(path);
-      bool likely = lower.find("menu") != std::string::npos ||
-                    lower.find("environment") != std::string::npos ||
-                    lower.find("floor") != std::string::npos ||
-                    lower.find("note") != std::string::npos ||
-                    lower.find("sky") != std::string::npos ||
-                    lower.find("star") != std::string::npos ||
-                    lower.find("background") != std::string::npos ||
-                    lower.find("particle") != std::string::npos ||
-                    lower.find("effect") != std::string::npos;
-      if (pass == 0) { ++total; if (likely) ++likelyTotal; }
-      if (pass == 0 && !likely) continue;
-      if (pass == 1 && likely) continue;
-      if (pass == 0 && likelyPrinted >= 240) continue;
-      if (pass == 1 && otherPrinted >= 160) continue;
-
-      __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_PROBE %s path=%s",
-                          likely ? "LIKELY" : "OTHER", path.c_str());
-      if (pass == 0) ++likelyPrinted; else ++otherPrinted;
+// Cache a standalone copy of the exact MenuFeet object, not the surrounding
+// MenuEnvironmentCore or other menu decoration branches. A dormant persistent
+// clone keeps its original mesh/materials even when the menu scene unloads.
+void CacheGameplayMenuFeet() {
+  // Reacquire the ORIGINAL on each newly loaded menu scene. The persistent
+  // gameplay clone survives scene loads, but its source does not.
+  if (menuFeetSourceTransform || menuFeetSearchBudget <= 0) return;
+  auto source = ::UnityEngine::GameObject::Find(::StringW("MenuFeet"));
+  if (!source) {
+    // Inactive parents can hide the source from GameObject.Find. This fallback
+    // scan has a strict budget and never runs on the rendering thread.
+    --menuFeetSearchBudget;
+    auto transforms =
+        ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+    for (auto t : transforms) {
+      if (t && ObjectName(t) == "MenuFeet") {
+        source = t->get_gameObject();
+        break;
+      }
     }
   }
+  if (!source) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_FEET source not yet found; attemptsLeft=%d",
+                        menuFeetSearchBudget);
+    return;
+  }
+  menuFeetSourceTransform = source->get_transform();
+  if (gameplayMenuFeetCopy) return; // already have an isolated persistent clone
+  // Clone only MenuFeet. Remove build/version UI and adjust the Feet markers
+  // in the gameplay copy without touching the original menu hierarchy.
+  auto copy = ::UnityEngine::Object::Instantiate<::UnityEngine::GameObject*>(
+      static_cast<::UnityEngine::GameObject*>(source));
+  if (!copy) {
+    __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                        "MENU_FEET failed to instantiate standalone gameplay copy");
+    return;
+  }
+  copy->SetActive(false);
+  copy->set_name(::StringW("SeeThroughGameplayMenuFeet"));
+  auto copyTransform = copy->get_transform();
+  if (copyTransform && menuFeetSourceTransform) {
+    // The copy has no parent; preserve the source's apparent scene scale.
+    copyTransform->set_position(menuFeetSourceTransform->get_position());
+    copyTransform->set_rotation(menuFeetSourceTransform->get_rotation());
+    copyTransform->set_localScale(menuFeetSourceTransform->get_lossyScale());
+    std::vector<::UnityEngine::Transform*> stack{copyTransform};
+    int excluded = 0;
+    while (!stack.empty()) {
+      auto node = stack.back();
+      stack.pop_back();
+      if (node != static_cast<::UnityEngine::Transform*>(copyTransform)) {
+        const std::string name = ObjectName(node);
+        const std::string lower = ToLower(name);
+        // These four fields are real Quest 1.45.3 children of MenuFeet.
+        // Also catch any other explicitly version/build-number-named labels.
+        if (name == "PlatformId" || name == "BuildId" ||
+            name == "BuildLabel" ||
+            lower.find("version") != std::string::npos ||
+            lower.find("buildnumber") != std::string::npos) {
+          auto excludedObject = node->get_gameObject();
+          if (excludedObject) {
+            excludedObject->SetActive(false);
+            ::UnityEngine::Object::Destroy(excludedObject);
+            ++excluded;
+          }
+          continue; // Removing a metadata parent also removes its children.
+        }
+        // The game prefab uses Y=0.005 for its "Feet" marker children.
+        // Place these on Y=0 without altering X/Z or their other descendants.
+        if (name == "Feet" || name.starts_with("Feet (")) {
+          auto position = node->get_localPosition();
+          position.y = 0.0f;
+          node->set_localPosition(position);
+        }
+      }
+      for (int i = 0, n = node->get_childCount(); i < n; ++i) {
+        auto child = node->GetChild(i);
+        if (child) stack.push_back(child);
+      }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_FEET gameplay clone created metadataSubtreesRemoved=%d",
+                        excluded);
+  }
+  ::UnityEngine::Object::DontDestroyOnLoad(copy);
+  gameplayMenuFeetCopy = copy;
+}
+
+void SetGameplayMenuFeetVisible(bool visible) {
+  if (!gameplayMenuFeetCopy) return;
+  if (gameplayMenuFeetCopy->get_activeSelf() != visible) {
+    gameplayMenuFeetCopy->SetActive(visible);
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_FEET gameplayCopy visible=%d", visible);
+  }
+}
+
+// The menu cleanup allowlist can hide an ancestor of MenuFeet (not just the
+// MenuFeet object itself). Temporarily detach the ORIGINAL to the safe menu
+// Wrapper, keeping its world transform unchanged. No other child comes along.
+void PreserveOriginalMenuFeet() {
+  if (!menuFeetSourceTransform || menuFeetSourceReparented) return;
+  auto source = static_cast<::UnityEngine::Transform*>(menuFeetSourceTransform);
+  bool wouldBeHidden = false;
+  for (auto ancestor = source->get_parent(); ancestor;
+       ancestor = ancestor->get_parent()) {
+    if (IsTestedMenuCleanupPath(MenuObjectPath(ancestor))) {
+      wouldBeHidden = true;
+      break;
+    }
+  }
+  if (!wouldBeHidden) return;
+  auto wrapper = ::UnityEngine::GameObject::Find(::StringW("Wrapper"));
+  if (!wrapper || !wrapper->get_transform()) {
+    __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                        "MENU_FEET cannot protect source: menu Wrapper unavailable");
+    return;
+  }
+  menuFeetOriginalParent = source->get_parent();
+  source->SetParent(wrapper->get_transform(), true);
+  menuFeetSourceReparented = true;
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "MENU_PROBE SUMMARY totalRenderers=%d likely=%d loggedLikely=%d loggedOther=%d",
-                      total, likelyTotal, likelyPrinted, otherPrinted);
+                      "MENU_FEET protected original from parent scene cleanup");
+}
+
+void RestoreOriginalMenuFeetParent() {
+  if (menuFeetSourceReparented && menuFeetSourceTransform &&
+      menuFeetOriginalParent) {
+    menuFeetSourceTransform->SetParent(menuFeetOriginalParent, true);
+  }
+  menuFeetSourceReparented = false;
+  menuFeetOriginalParent = nullptr;
 }
 
 void ApplyMenuDecorationsCleanup() {
-  // Cleanup is strictly opt-in, never triggered by gameplay passthrough alone.
-  if (inLevel || !inMainMenu || !menuPassthroughEnabled) return;
-  DumpMenuGeometryOnce();
+  // A failed-results override explicitly requests passthrough for this panel.
+  // Only clean previously tested menu paths while it is visible/fading.
+  if (inLevel || !inMainMenu ||
+      !(menuPassthroughEnabled || failureResultsHoldActive ||
+        failureResultsFadeActive)) return;
+  CacheGameplayMenuFeet();
+  PreserveOriginalMenuFeet();
   const auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
   int disabled = 0;
-  std::array<bool, 7> seen{};
-  static constexpr std::array<std::string_view, 7> targets = {
-      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/MenuFogRing",
-      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BackgroundGradient",
-      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/BasicMenuGround",
-      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/Notes",
-      "Wrapper/MenuEnvironmentManager/DefaultMenuEnvironment/PileOfNotes",
-      "Wrapper/MenuEnvironmentCore",
-      "Wrapper/MenuCore/Origin/MenuMainCamera/DustPS",
-  };
   for (auto item : transforms) {
     if (!item) continue;
     // Most Transform objects are UI or gameplay systems. Check the leaf name
@@ -1183,8 +1342,6 @@ void ApplyMenuDecorationsCleanup() {
     if (IsProtectedMenuHierarchy(item)) continue;
     const std::string path = MenuObjectPath(item);
     if (!IsTestedMenuCleanupPath(path)) continue;
-    auto match = std::find(targets.begin(), targets.end(), std::string_view(path));
-    if (match != targets.end()) seen[match - targets.begin()] = true;
     auto go = item->get_gameObject();
     if (!go || !go->get_activeSelf() || MenuObjectAlreadyHidden(go)) continue;
     // Original inactive state is preserved by only tracking activeSelf=true.
@@ -1198,17 +1355,7 @@ void ApplyMenuDecorationsCleanup() {
   if (disabled) {
     __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP summary disabled=%d tracked=%zu", disabled, hiddenMenuObjects.size());
   }
-  // Only report absent paths during the first diagnostic pass, to avoid spam.
-  // Differences between PC and Quest hierarchy do not trigger name-only hiding.
-  if (menuDiscoveryLogBudget > 0) {
-    for (size_t i = 0; i < targets.size(); ++i) {
-      if (!seen[i]) {
-        __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP path missing: %s", targets[i].data());
-        --menuDiscoveryLogBudget;
-      }
-    }
-    menuDiscoveryLogBudget = 0;
-  }
+
 }
 
 // Before gameplay, leave MenuEnvironmentCore hidden to prevent menu fog and
@@ -1227,6 +1374,7 @@ void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
     ++restored;
   }
   hiddenMenuObjects.swap(deferred);
+  if (!deferMenuCore && !inLevel) RestoreOriginalMenuFeetParent();
   if (restored || !hiddenMenuObjects.empty()) {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "MENU_CLEANUP restore restored=%d deferred=%zu",
@@ -1241,7 +1389,6 @@ void SetOvrManagerPassthroughEnabled(bool enabled) {
 
   bool targetState = enabled;
   auto manager = FindOvrManager();
-  bool hasManager = manager;
   if (manager) {
     if (enabled && !ovrManagerStateCaptured) {
       originalOvrManagerPassthroughEnabled = manager->__cordl_internal_get_isInsightPassthroughEnabled();
@@ -1256,20 +1403,15 @@ void SetOvrManagerPassthroughEnabled(bool enabled) {
   // Keep the OVRManager passthrough request and transparent camera clearing.
   ::GlobalNamespace::OVRManager::UpdateInsightPassthrough(targetState);
   ovrManagerPassthroughRequested = enabled;
-  if (!ovrManagerTargetLogged || lastOvrManagerTarget != targetState) {
-    ovrManagerTargetLogged = true;
-    lastOvrManagerTarget = targetState;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "OVRManager passthrough target=%d manager=%d original=%d",
-                        targetState, hasManager, originalOvrManagerPassthroughEnabled);
-    PaperLogger.info("OVRManager passthrough target={}, manager={}, original={}",
-                     targetState, hasManager, originalOvrManagerPassthroughEnabled);
-  }
   if (!enabled) {
     ovrManagerStateCaptured = false;
   }
 }
 
 void SetPassthroughVisible(bool visible) {
+  // Restore normal boundary before tearing down passthrough; even a protected
+  // map or an early scene exit must never leave suppression requested.
+  if (!visible) RequestBoundarySuppression(false, "SetPassthroughVisibleOff");
   SetOvrManagerPassthroughEnabled(visible);
 
   if (!passthroughLayer) {
@@ -1311,7 +1453,6 @@ void ForcePassthroughLayerLifecycleOnce() {
   }
 
   passthroughLayerLifecycleForced = true;
-  LogPassthroughLayerState("before forced passthrough lifecycle", true);
 
   auto gameObject = passthroughLayer->get_gameObject();
   if (gameObject) {
@@ -1324,7 +1465,9 @@ void ForcePassthroughLayerLifecycleOnce() {
     passthroughLayer->Awake();
   }
 
-  passthroughLayer->OnEnable();
+  // Unity invokes OnEnable on the inactive->active transition above.
+  // A manual call can allocate a second auxiliary OVROverlay, leaking the
+  // first when OnDisable only cleans up the most recently tracked overlay.
   ApplyPassthroughVisualStyle();
   passthroughLayer->SyncToOverlay();
   passthroughLayer->LateUpdate();
@@ -1333,10 +1476,9 @@ void ForcePassthroughLayerLifecycleOnce() {
   if (overlay) {
     overlay->set_enabled(true);
     overlay->__cordl_internal_set_hidden(false);
-    overlay->OnEnable();
+    // Do not call overlay->OnEnable() directly: Unity owns this lifecycle.
   }
 
-  LogPassthroughLayerState("after forced passthrough lifecycle", true);
 }
 
 bool EnsurePassthroughLayer() {
@@ -1416,78 +1558,72 @@ bool EnsurePassthroughLayer() {
   passthroughLayer = layer;
   ApplyPassthroughVisualStyle();
 
+  AuditPassthroughOverlays("before-initial-activation");
   gameObject->SetActive(true);
-  LogPassthroughLayerState("after OVRPassthroughLayer SetActive", true);
   ForcePassthroughLayerLifecycleOnce();
   SetPassthroughVisible(true);
+  AuditPassthroughOverlays("after-initial-activation");
   TryCreateOverlayLayerDirectly("EnsurePassthroughLayer");
-  LogPassthroughLayerState("after OVRPassthroughLayer visible", true);
   AndroidInfo("Created OVR passthrough underlay.");
   PaperLogger.info("Created OVR passthrough underlay.");
   return true;
 }
 
 void ApplyEffectIfNeeded() {
-  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
-    --tutorialDiagnosticBudget;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TUTORIAL_DIAG apply_effect inLevel=%d inMenu=%d gameplaySetting=%d menuSetting=%d policyActive=%d policyAllowed=%d effect=%d delay=%d overlay=%d",
-                        inLevel, inMainMenu, gameplayPassthroughEnabled, menuPassthroughEnabled,
-                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough(),
-                        EffectShouldRun(), environmentCleanupDelayFrames, passthroughLayer ? 1 : 0);
-  }
   if (!EffectShouldRun()) {
+    SetGameplayMenuFeetVisible(false);
     return;
   }
 
-  if (!EnsurePassthroughLayer()) {
-    if (gridEnvironmentName == "TutorialEnvironment")
-      __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                          "TUTORIAL_DIAG blocked_waiting_for_passthrough_layer");
-    return;
-  }
+  if (!EnsurePassthroughLayer()) return;
 
   // Transparent clearing is part of passthrough compositing, not environment
   // removal. The EnvInfo-scoped object deactivation below is the only removal path.
   MakeCameraClearsTransparent(!inLevel);
   if (inLevel) {
+    SetGameplayMenuFeetVisible(true);
     // Original gameplay behavior, including Glass Desert's HUD exemption.
     if (environmentCleanupDelayFrames == 0) ApplyEnvironmentAndHudLayout();
   } else {
     // Menu-only cleanup: no gameplay environment/HUD traversal here.
     ApplyMenuDecorationsCleanup();
   }
-  LogPassthroughLayerState("after applying passthrough effect");
   TryCreateOverlayLayerDirectly("ApplyEffectIfNeeded");
   SubmitOverlayLayerDirectly("ApplyEffectIfNeeded");
 }
 
-void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel = false) {
+void DisableEffect(bool gameplaySceneAlreadyUnloaded = false,
+                   bool enteringLevel = false,
+                   bool preserveOverlayForFailedRestart = false) {
+  SetGameplayMenuFeetVisible(false);
+  // A failed song can immediately relaunch without visiting the menu.
+  // Only in that transition, preserve the *same* active OVROverlay so
+  // OnDisable cannot leave a camera-rendering callback on a destroyed object.
+  // Still release boundary and notify GT that the outgoing scene is finished.
+  // In every other case keep #223's normal full teardown, which makes the
+  // menu toggle work correctly.
+  if (preserveOverlayForFailedRestart) {
+    RequestBoundarySuppression(false, "FailedRestartHold");
+    PublishPassthroughForScene(false);
+  } else {
+    SetPassthroughVisible(false);
+  }
   // When Campaign returns without StandardLevelGameplayManager exit hooks,
   // by the time the menu is detected the gameplay scene has already unloaded.
   // UnityW wrapper pointer checks are not sufficient to safely call SetActive
   // on objects destroyed by that unload. Discard these stale scene references.
-  if (exitTraceActive) AndroidInfo("EXIT_TRACE begin overlay disable");
-  SetPassthroughVisible(false);
-  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed overlay disable; begin camera restore");
+  ResetHealthOutlineAnimation();
   RestoreGridCubeVisuals(gameplaySceneAlreadyUnloaded);
   if (gameplaySceneAlreadyUnloaded) {
-    __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                        "EXIT_TRACE scene already unloaded: discarding %zu gameplay objects, %zu HUD transforms and %zu camera states",
-                        hiddenSceneObjects.size(), modifiedHudTransforms.size(), changedCameras.size());
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
     changedCameras.clear();
   } else {
     RestoreCameraClears();
-    if (exitTraceActive) AndroidInfo("EXIT_TRACE completed camera restore; begin scene restore");
     RestoreHiddenSceneObjects();
-    if (exitTraceActive) AndroidInfo("EXIT_TRACE completed scene restore");
     RestoreHudLayout();
   }
-  if (exitTraceActive) AndroidInfo("EXIT_TRACE begin menu restore");
   RestoreHiddenMenuObjects(enteringLevel);
-  if (exitTraceActive) AndroidInfo("EXIT_TRACE completed menu restore; cleanup complete");
   environmentCleanupDelayFrames = 0;
   sceneRefreshPasses = 0;
   ringScanTick = 0;
@@ -1514,18 +1650,21 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
-  tutorialCleanupLogBudget = 4;
-  tutorialDiagnosticBudget = 8;
-  if (gridEnvironmentName == "TutorialEnvironment")
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TUTORIAL_DIAG enter_level source=%s gameplaySetting=%d policyActive=%d policyAllowed=%d menu=%d",
-                        source, gameplayPassthroughEnabled,
-                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough(), inMainMenu);
+  AuditPassthroughOverlays("before-level-start");
+  // Capture while the menu still exists, before disabling or unloading it.
+  CacheGameplayMenuFeet();
+  // The source belongs to the outgoing menu. Never dereference these scene
+  // references after a level transition destroys that scene.
+  menuFeetSourceTransform = nullptr;
+  menuFeetOriginalParent = nullptr;
+  menuFeetSourceReparented = false;
+  menuFeetSearchBudget = 3;
+  // Never carry a failed results panel (or its fade) into another level.
+  failureResultsPending = false;
+  failureResultsHoldActive = false;
+  failureResultsFadeActive = false;
   songFinishPending = false;
-  songFinishOverlayTicks = 0;
-  ClearGridCubeRendererReferences("EnterLevel");
-  beatLineSuppressedUpdates = 0;
-  beatLineSuppressionLogBudget = 4;
+  ClearGridCubeRendererReferences();
   if (!MapPolicy::IsGameplayPolicyActive()) {
     // Tutorial is vanilla gameplay with no BeatmapKey. Other alternative
     // modes stay fail-closed; don't trust a stale SongCore selection or just
@@ -1540,7 +1679,6 @@ void EnterLevel(char const* source) {
     }
   }
   gameplayFallbackTick = 0;
-  gameplayFallbackLogBudget = 24;
   pendingAlternativeGameplay = false;
   pendingAlternativeMenuAbsentSamples = 0;
   gameplaySawMenuDisappear = false;
@@ -1551,22 +1689,28 @@ void EnterLevel(char const* source) {
                       source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
   // Restore menu decorations before gameplay, but keep MenuEnvironmentCore
   // disabled until gameplay exits to prevent menu fog leaking into levels.
-  DisableEffect(false, true);
+  // Only a directly following standard gameplay launch after a failed song
+  // may reuse the old layer; a normal menu-originated start still uses #223's
+  // full disable/enable path. A map blocked by policy never reuses passthrough.
+  const bool reuseFailedRestartOverlay =
+      failedRestartOverlayHoldPending &&
+      std::string_view(source) == "GameplayCoreInstaller" &&
+      !inMainMenu && gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough();
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+      "FAILED_RESTART enter session=%d pending=%d reuse=%d source=%s",
+      gameplaySessionId, failedRestartOverlayHoldPending, reuseFailedRestartOverlay, source);
+  failedRestartOverlayHoldPending = false;
+  DisableEffect(false, true, reuseFailedRestartOverlay);
   inMainMenu = false;
   inLevel = true;
   EnsureMenuTicker();
   environmentCleanupDelayFrames = 3;
-  sceneRefreshPasses = 12;
+  sceneRefreshPasses = 0;
   ResetRingScanWindow();
-  ringScanLogBudget = 12;
-  ringScanPathLogBudget = 10;
-  passthroughLayerStateLogsRemaining = 8;
   directOverlayCreateAttemptsRemaining = 24;
-  overlayCreateHookLogsRemaining = 8;
-  overlaySubmitHookLogsRemaining = 24;
   directOverlaySubmitFrameIndex = 0;
-  directOverlaySubmitLogsRemaining = 60;
   ApplyEffectIfNeeded();
+  AuditPassthroughOverlays("after-level-start");
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnterLevel complete source=%s session=%d", source, gameplaySessionId);
 }
@@ -1592,70 +1736,52 @@ void EnsureMenuTicker() {
   menuTickerObject = gameObject;
   AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
   // A single asynchronous .bplist download, even if the menu gets reopened.
-  // Keep the whitelist policy active without the alpha.1 diagnostic UI label.
+  // Keep the whitelist map policy active regardless of menu visibility.
   PlaylistWhitelist::StartOnce(nullptr);
 }
 
-void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "EXIT_TRACE requested source=%s session=%d inLevel=%d",
-                      source, gameplaySessionId, inLevel);
-  // Deactivate only on actual teardown (OnDestroy or verified menu recovery).
-  // HandleSongDidFinish no longer calls ExitLevel, so passthrough remains
-  // available during the score/results transition.
-  if (!inLevel) {
-    AndroidInfo("EXIT_TRACE skipped duplicate exit");
-    return;
-  }
-  if (songFinishPending) {
-    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - songFinishStartedAt).count();
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "LEVEL_FINISH teardown source=%s session=%d elapsedMs=%lld overlayTicks=%d sceneAlreadyUnloaded=%d",
-                        source, gameplaySessionId, static_cast<long long>(elapsedMs),
-                        songFinishOverlayTicks, gameplaySceneAlreadyUnloaded);
-  } else {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "LEVEL_FINISH exit_without_finish source=%s session=%d sceneAlreadyUnloaded=%d",
-                        source, gameplaySessionId, gameplaySceneAlreadyUnloaded);
-  }
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "EXIT_TRACE cleanup begin source=%s session=%d sceneObjects=%zu menuObjects=%zu cameras=%zu hud=%zu",
-                      source, gameplaySessionId, hiddenSceneObjects.size(), hiddenMenuObjects.size(),
-                      changedCameras.size(), modifiedHudTransforms.size());
-  exitTraceActive = true;
-  DisableEffect(gameplaySceneAlreadyUnloaded);
-  exitTraceActive = false;
+void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false,
+               bool preserveOverlayForFailedRestart = false) {
+  // Tear down only after gameplay actually ends, not at the song-finish event.
+  if (!inLevel) return;
+  AuditPassthroughOverlays("before-level-exit");
+  DisableEffect(gameplaySceneAlreadyUnloaded, false, preserveOverlayForFailedRestart);
+  AuditPassthroughOverlays("after-level-exit");
   inLevel = false;
   inMainMenu = false;
   songFinishPending = false;
-  songFinishOverlayTicks = 0;
   gridEnvironmentActive = false;
   gridEnvironmentName.clear();
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "BEAT_LINE gameplay exit session=%d characteristic=%d suppressedUpdates=%d",
-                      gameplaySessionId, rotationalCharacteristic, beatLineSuppressedUpdates);
   rotationalBeatmapActive = false;
-  rotationalCharacteristic = -1;
   MapPolicy::EndGameplay();
   pendingAlternativeGameplay = false;
   pendingAlternativeMenuAbsentSamples = 0;
   gameplaySawMenuDisappear = false;
   alternativeGameplayCleanupPasses = 0;
   alternativeGameplayCleanupAttempts = 0;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "EXIT_TRACE cleanup complete source=%s session=%d", source, gameplaySessionId);
+  PaperLogger.info("Exited gameplay session {} ({})", gameplaySessionId, source);
 }
 
 void EnterMenu() {
   FreezeGuard::Cancel("EnterMenu");
   if (inLevel) return;
   EnsureMenuTicker();
+  CacheGameplayMenuFeet();
+  SetGameplayMenuFeetVisible(false);
   const bool enteringMenuScene = !inMainMenu;
   // Only restore a core deferred for the gameplay transition when we
   // actually enter the menu; UI navigation must not toggle scenery.
   if (enteringMenuScene && !hiddenMenuObjects.empty()) RestoreHiddenMenuObjects();
   inMainMenu = true;
+  if (failedRestartOverlayHoldPending) {
+    // We reached an actual menu/results scene instead of an immediate level
+    // restart. Apply the normal #223 OFF path only if passthrough isn't needed
+    // here; the failed-results outline hold/fade remains respected.
+    failedRestartOverlayHoldPending = false;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+        "FAILED_RESTART cancelled: destination=menu shouldRun=%d", EffectShouldRun());
+    if (!EffectShouldRun()) SetPassthroughVisible(false);
+  }
   if (enteringMenuScene) {
     menuOverlayRetryCycles = 0;
     menuOverlayRetryFrames = 0;
@@ -1663,7 +1789,7 @@ void EnterMenu() {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
   }
-  if (menuPassthroughEnabled) ApplyEffectIfNeeded();
+  if (EffectShouldRun()) ApplyEffectIfNeeded();
 }
 
 // Recovery shared by menu ticker and settings callbacks. Campaign (or other
@@ -1684,7 +1810,7 @@ bool RecoverStaleGameplayMenu(char const* source) {
 
 void RefreshSettingEffect() {
   if (EffectShouldRun()) {
-    sceneRefreshPasses = 12;
+    sceneRefreshPasses = 0;
     ApplyEffectIfNeeded();
   } else {
     DisableEffect();
@@ -1727,7 +1853,6 @@ void RegisterGameplaySetupToggle() {
                 if (!inLevel) {
                   EnsureMenuTicker();
                   if (value) {
-                    menuHierarchyDumped = false;
                     menuOverlayRetryFrames = 0;
                     menuOverlayRetryCycles = 0;
                     directOverlayCreateAttemptsRemaining = 24;
@@ -1739,6 +1864,41 @@ void RegisterGameplaySetupToggle() {
               });
           if (menuToggle) menuToggle->get_gameObject()->set_name("SeeThroughMenuToggle");
 
+          // Gameplay policy belongs next to the gameplay/menu toggles rather
+          // than in the standalone appearance customization panel.
+          auto mapOverrideToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Allow Passthrough on Modded Maps",
+              getModConfig().AllowProtectedMaps.GetValue(), [](bool value) {
+                getModConfig().AllowProtectedMaps.SetValue(value);
+                MapPolicy::SetOverride(value);
+              });
+          if (mapOverrideToggle) {
+            mapOverrideToggle->get_gameObject()->set_name("SeeThroughModdedMapOverrideToggle");
+            BSML::Lite::AddHoverHint(mapOverrideToggle->get_transform(),
+                "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
+          }
+
+
+        },
+        BSML::MenuType::All);
+  } catch (...) {
+    AndroidInfo("BSML gameplay setup toggle registration threw an exception.");
+    PaperLogger.warn("BSML gameplay setup toggle registration threw an exception.");
+    return;
+  }
+
+  if (bsmlRegistered) {
+    PaperLogger.info("Registered gameplay setup toggle.");
+  } else {
+    PaperLogger.warn("Failed to register gameplay setup toggle.");
+  }
+}
+void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
+  if (!viewRoot) return;
+  auto container = BSML::Lite::CreateScrollableSettingsContainer(viewRoot);
+  ::UnityEngine::Transform* settingsParent = container
+      ? static_cast<::UnityEngine::Transform*>(container->get_transform()) : viewRoot;
+  // Existing customization settings, moved out of the Solo Mods tab.
           // Quest BSML's ScrollViewContentContainer has childControlHeight=false.
           // LayoutElement preferredHeight ALONE is ignored there: the scroll
           // group's child height is taken from RectTransform.sizeDelta.y.
@@ -1760,39 +1920,88 @@ void RegisterGameplaySetupToggle() {
           };
           addSpacer(9.0f);
 
-          auto mapOverrideToggle = BSML::Lite::CreateToggle(
-              settingsParent, "Allow Passthrough on Modded Maps",
-              getModConfig().AllowProtectedMaps.GetValue(), [](bool value) {
-                getModConfig().AllowProtectedMaps.SetValue(value);
-                MapPolicy::SetOverride(value);
+          auto outlineToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Outline Effect", outlineEffectEnabled, [](bool enabled) {
+                if (enabled && outlineHealthFlashEnabled) return;
+                outlineEffectEnabled = enabled;
+                getModConfig().OutlineEffect.SetValue(enabled);
+                RefreshOutlineModeControls();
+                if (EffectShouldRun() && passthroughLayer) {
+                  ApplyPassthroughVisualStyle();
+                  passthroughLayer->SyncToOverlay();
+                }
               });
-          if (mapOverrideToggle) {
-            mapOverrideToggle->get_gameObject()->set_name("SeeThroughModdedMapOverrideToggle");
-            BSML::Lite::AddHoverHint(mapOverrideToggle->get_transform(),
-                "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
+          if (outlineToggle) {
+            auto toggleObject = outlineToggle->get_gameObject();
+            toggleObject->set_name("SeeThroughOutlineEffectToggle");
+            outlineToggleGroup = toggleObject->GetComponent<::UnityEngine::CanvasGroup*>();
+            if (!outlineToggleGroup)
+              outlineToggleGroup = toggleObject->AddComponent<::UnityEngine::CanvasGroup*>();
+            BSML::Lite::AddHoverHint(outlineToggle->get_transform(),
+                "Use custom RGB outlines. Mutually exclusive with health-reactive outlines.");
           }
-
-          addSpacer(6.0f);
-          auto header = BSML::Lite::CreateText(settingsParent, "Passthrough customization");
-          if (header) {
-            header->set_fontSize(5.25f);
-            header->set_alignment(::TMPro::TextAlignmentOptions::Center);
-            header->set_enableWordWrapping(false);
-            // Center the heading across a full settings-row width. The
-            // real RectTransform height (not only the LayoutElement) is
-            // essential when using Quest BSML's non-controlling scroll layout.
-            auto rect = header->get_rectTransform();
-            if (rect) rect->set_sizeDelta({84.0f, 12.0f});
-            auto go = header->get_gameObject();
-            auto layout = go->GetComponent<::UnityEngine::UI::LayoutElement*>();
-            if (!layout) layout = go->AddComponent<::UnityEngine::UI::LayoutElement*>();
-            if (layout) {
-              layout->set_minHeight(12.0f);
-              layout->set_preferredHeight(12.0f);
-              layout->set_flexibleHeight(0.0f);
+          // Independent edge color controls; no interaction with the existing
+          // RGB/HSL/HSV feed tint or brightness/contrast slider values.
+          const auto refreshOutlineColor = []() {
+            if (EffectShouldRun() && passthroughLayer) {
+              ApplyPassthroughVisualStyle();
+              passthroughLayer->SyncToOverlay();
             }
+          };
+          auto outlineRedSlider = BSML::Lite::CreateSliderSetting(
+              settingsParent, "Outline Red", 0.01f, outlineRed, 0.0f, 1.0f,
+              0.05f, true, {0, 0}, [refreshOutlineColor](float value) {
+                outlineRed = std::clamp(value, 0.0f, 1.0f);
+                getModConfig().OutlineRed.SetValue(outlineRed);
+                refreshOutlineColor();
+              });
+          if (outlineRedSlider) outlineColorRows[0] = outlineRedSlider->get_gameObject();
+          auto outlineGreenSlider = BSML::Lite::CreateSliderSetting(
+              settingsParent, "Outline Green", 0.01f, outlineGreen, 0.0f, 1.0f,
+              0.05f, true, {0, 0}, [refreshOutlineColor](float value) {
+                outlineGreen = std::clamp(value, 0.0f, 1.0f);
+                getModConfig().OutlineGreen.SetValue(outlineGreen);
+                refreshOutlineColor();
+              });
+          if (outlineGreenSlider) outlineColorRows[1] = outlineGreenSlider->get_gameObject();
+          auto outlineBlueSlider = BSML::Lite::CreateSliderSetting(
+              settingsParent, "Outline Blue", 0.01f, outlineBlue, 0.0f, 1.0f,
+              0.05f, true, {0, 0}, [refreshOutlineColor](float value) {
+                outlineBlue = std::clamp(value, 0.0f, 1.0f);
+                getModConfig().OutlineBlue.SetValue(outlineBlue);
+                refreshOutlineColor();
+              });
+          if (outlineBlueSlider) outlineColorRows[2] = outlineBlueSlider->get_gameObject();
+          RefreshOutlineRows();
+          addSpacer(6.0f);
+
+          // Keep both mode toggles visible, but grey out the unavailable one.
+          // These controls are exclusive; health red never adds to static RGB.
+          auto healthFlashToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Outline flash on health loss",
+              outlineHealthFlashEnabled, [](bool enabled) {
+                if (enabled && outlineEffectEnabled) return;
+                outlineHealthFlashEnabled = enabled;
+                getModConfig().OutlineHealthFlash.SetValue(enabled);
+                ResetHealthOutlineAnimation();
+                RefreshOutlineModeControls();
+                if (EffectShouldRun() && passthroughLayer) {
+                  ApplyPassthroughVisualStyle();
+                  passthroughLayer->SyncToOverlay();
+                }
+              });
+          if (healthFlashToggle) {
+            auto toggleObject = healthFlashToggle->get_gameObject();
+            toggleObject->set_name("SeeThroughOutlineHealthFlashToggle");
+            outlineHealthToggleGroup = toggleObject->GetComponent<::UnityEngine::CanvasGroup*>();
+            if (!outlineHealthToggleGroup)
+              outlineHealthToggleGroup = toggleObject->AddComponent<::UnityEngine::CanvasGroup*>();
+            BSML::Lite::AddHoverHint(healthFlashToggle->get_transform(),
+                "Flash red on health loss and pulse red when health is low. "
+                "Mutually exclusive with custom RGB outlines.");
           }
-          addSpacer(4.0f);
+          RefreshOutlineModeControls();
+          addSpacer(6.0f);
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.
@@ -1898,24 +2107,74 @@ void RegisterGameplaySetupToggle() {
                 WriteFloatConfig(kContrastConfigKey, colorSettings.contrast);
                 changeColor();
               });
-        },
-        BSML::MenuType::All);
-  } catch (...) {
-    AndroidInfo("BSML gameplay setup toggle registration threw an exception.");
-    PaperLogger.warn("BSML gameplay setup toggle registration threw an exception.");
-    return;
-  }
 
-  if (bsmlRegistered) {
-    PaperLogger.info("Registered gameplay setup toggle.");
-  } else {
-    PaperLogger.warn("Failed to register gameplay setup toggle.");
+}
+
+} // namespace
+
+void SeeThroughRuntime::CustomizationViewController::DidActivate(
+    bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
+  if (!firstActivation) return;
+  BuildCustomizationPanel(this->get_transform());
+}
+
+void SeeThroughRuntime::CustomizationFlowCoordinator::Awake() {
+  if (!customizationView) {
+    customizationView = BSML::Helpers::CreateViewController<
+        SeeThroughRuntime::CustomizationViewController*>();
   }
 }
-} // namespace
+
+void SeeThroughRuntime::CustomizationFlowCoordinator::DidActivate(
+    bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
+  if (!firstActivation) return;
+  SetTitle("SeeThrough Customization", HMUI::ViewController::AnimationType::In);
+  this->____showBackButton = true;
+  ProvideInitialViewControllers(customizationView, nullptr, nullptr, nullptr, nullptr);
+}
+
+void SeeThroughRuntime::CustomizationFlowCoordinator::BackButtonWasPressed(
+    HMUI::ViewController* topViewController) {
+  if (this->____parentFlowCoordinator) {
+    this->____parentFlowCoordinator->DismissFlowCoordinator(
+        this, HMUI::ViewController::AnimationDirection::Horizontal, nullptr, false);
+  }
+}
 
 void SeeThroughRuntime::MenuTicker::Update() {
   FreezeGuard::Pulse();
+  // Continue the post-failure fade after the ResultsViewController disappears.
+  // If menu passthrough is normally OFF, keep the underlay until the 0.4s
+  // fade finishes, then restore the previous opaque menu/camera state.
+  if (failureResultsFadeActive && !inLevel && passthroughLayer) {
+    if (ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+    if (!failureResultsFadeActive && !menuPassthroughEnabled) {
+      DisableEffect();
+      return;
+    }
+  }
+  // Animate only while active: no hierarchy scans, and no overlay sync when
+  // the red style hasn't changed. Works even for alternative game managers.
+  if ((outlineDamageFlashActive || outlineCriticalPulseActive ||
+       outlineRecoveryFadeActive || outlineDeathRampActive) &&
+      outlineHealthFlashEnabled && inLevel && EffectShouldRun() && passthroughLayer) {
+    if (ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+  }
+  if (!boundarySuppressionDesired && !boundarySuppressionConfirmed) {
+    RequestBoundarySuppression(false, "TickerRestoreRetry");
+  }
+  // Ensure a missing/disabled overlay or policy change releases the boundary
+  // even when a gameplay manager stops calling its normal Update callback.
+  if (boundarySuppressionDesired &&
+      (!EffectShouldRun() || !passthroughLayer ||
+       !passthroughLayer->get_enabled() ||
+       !passthroughLayer->get_gameObject() ||
+       !passthroughLayer->get_gameObject()->get_activeInHierarchy() ||
+       passthroughLayer->__cordl_internal_get_hidden())) {
+    RequestBoundarySuppression(false, "TickerFailsafe");
+  }
   if (inLevel) {
     // Inspect scene presence independently of enabled options. An alternative
     // gameplay manager may not invoke StandardLevelGameplayManager::OnDestroy.
@@ -1934,24 +2193,12 @@ void SeeThroughRuntime::MenuTicker::Update() {
     // transition without redoing expensive environment cleanup.
     if (songFinishPending && EffectShouldRun() && passthroughLayer) {
       SubmitOverlayLayerDirectly("LevelFinishTicker");
-      ++songFinishOverlayTicks;
-      if (songFinishOverlayTicks == 1 || songFinishOverlayTicks == 120)
-        __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                            "LEVEL_FINISH overlay heartbeat session=%d ticks=%d",
-                            gameplaySessionId, songFinishOverlayTicks);
     }
     // Alternative gameplay managers may lack StandardLevelGameplayManager
     // updates. Maintain the underlay in a bounded fallback, not every frame.
     if (gameplayFallbackTick % 30 != 0) return;
     const bool hasStandardManager = static_cast<bool>(
         ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::StandardLevelGameplayManager*>(true));
-    if (gameplayFallbackLogBudget > 0) {
-      --gameplayFallbackLogBudget;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "LIFECYCLE gameplay ticker session=%d standardManager=%d menuScene=%d overlay=%d refresh=%d",
-                          gameplaySessionId, hasStandardManager, IsActualMenuSceneLoaded(),
-                          passthroughLayer ? 1 : 0, sceneRefreshPasses);
-    }
     if (!hasStandardManager && gameplayPassthroughEnabled) {
       // The TutorialController may be instantiated after the menu departed.
       // If the initial unknown-metadata policy blocked the tutorial, retry
@@ -1967,6 +2214,9 @@ void SeeThroughRuntime::MenuTicker::Update() {
                               gameplaySessionId, gameplayFallbackTick);
         }
       }
+      // A verified tutorial may have just changed the policy. Do not create
+      // or submit passthrough on any other disallowed alternative map.
+      if (!EffectShouldRun()) return;
       // Calling ApplyEffectIfNeeded here every 30 frames repeatedly scans all
       // Transforms and ring components, causing severe Campaign stutters.
       // Keep XR submission independent; run one delayed full cleanup per
@@ -1999,13 +2249,7 @@ void SeeThroughRuntime::MenuTicker::Update() {
   // needed to identify nonstandard gameplay starts and restore state.
   if (++menuTickerFrames % 12 == 0) {
     const bool menuLoaded = IsActualMenuSceneLoaded();
-    if (menuLoaded != menuSceneLoadedLastReported) {
-      menuSceneLoadedLastReported = menuLoaded;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "MENU_TICKER sceneLoaded=%d inMainMenu=%d pendingAlternative=%d",
-                          menuLoaded, inMainMenu, pendingAlternativeGameplay);
-    }
-
+    if (menuLoaded && !menuFeetSourceTransform) CacheGameplayMenuFeet();
     if (pendingAlternativeGameplay && !menuLoaded) {
       if (++pendingAlternativeMenuAbsentSamples >= 2) {
         __android_log_print(ANDROID_LOG_INFO, "Transparency",
@@ -2018,13 +2262,14 @@ void SeeThroughRuntime::MenuTicker::Update() {
     }
 
     if (menuLoaded && !inMainMenu) EnterMenu();
-    else if (!menuLoaded && inMainMenu) {
+    else if (!menuLoaded && inMainMenu &&
+             !failureResultsHoldActive && !failureResultsFadeActive) {
       DisableEffect();
       inMainMenu = false;
     }
   }
 
-  if (!menuPassthroughEnabled || !EffectShouldRun() || !passthroughLayer) return;
+  if (!EffectShouldRun() || !passthroughLayer) return;
   auto overlay = GetPassthroughOverlay();
   if (overlay && overlay->get_layerId() != 0) {
     SubmitOverlayLayerDirectly("MenuTicker");
@@ -2040,42 +2285,56 @@ void SeeThroughRuntime::MenuTicker::Update() {
   }
 }
 
-MAKE_HOOK_MATCH(OVROverlay_CreateLayer, &::GlobalNamespace::OVROverlay::CreateLayer, bool, ::GlobalNamespace::OVROverlay* self, int32_t mipLevels, int32_t sampleCount,
-                ::GlobalNamespace::OVRPlugin_EyeTextureFormat etFormat, int32_t flags, ::GlobalNamespace::OVRPlugin_Sizei size, ::GlobalNamespace::OVRPlugin_OverlayShape shape) {
-  int32_t beforeLayerId = self ? self->get_layerId() : -1;
-  bool result = OVROverlay_CreateLayer(self, mipLevels, sampleCount, etFormat, flags, size, shape);
-
-  if (IsTransparencyOverlay(self) && overlayCreateHookLogsRemaining > 0) {
-    overlayCreateHookLogsRemaining--;
-    int32_t afterLayerId = self ? self->get_layerId() : -1;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "OVROverlay CreateLayer result=%d beforeId=%d afterId=%d mip=%d samples=%d format=%d flags=%d size=%dx%d shape=%d", result, beforeLayerId, afterLayerId,
-                        mipLevels, sampleCount, static_cast<int32_t>(etFormat), flags, size.w, size.h, static_cast<int32_t>(shape));
-    PaperLogger.info("OVROverlay CreateLayer result={}, beforeId={}, afterId={}, mip={}, samples={}, format={}, flags={}, size={}x{}, shape={}", result, beforeLayerId, afterLayerId,
-                     mipLevels, sampleCount, static_cast<int32_t>(etFormat), flags, size.w, size.h, static_cast<int32_t>(shape));
-  }
-
-  return result;
-}
-
-MAKE_HOOK_MATCH(OVROverlay_SubmitLayer, &::GlobalNamespace::OVROverlay::SubmitLayer, bool, ::GlobalNamespace::OVROverlay* self, bool overlay, bool headLocked,
-                bool noDepthBufferTesting, ::GlobalNamespace::OVRPose pose, ::UnityEngine::Vector3 scale, int32_t frameIndex) {
-  bool result = OVROverlay_SubmitLayer(self, overlay, headLocked, noDepthBufferTesting, pose, scale, frameIndex);
-
-  if (IsTransparencyOverlay(self) && overlaySubmitHookLogsRemaining > 0) {
-    overlaySubmitHookLogsRemaining--;
-    int32_t layerId = self ? self->get_layerId() : -1;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "OVROverlay SubmitLayer result=%d layerId=%d overlay=%d headLocked=%d noDepth=%d frame=%d scale=%.3f,%.3f,%.3f",
-                        result, layerId, overlay, headLocked, noDepthBufferTesting, frameIndex, scale.x, scale.y, scale.z);
-    PaperLogger.info("OVROverlay SubmitLayer result={}, layerId={}, overlay={}, headLocked={}, noDepth={}, frame={}, scale={},{},{}", result, layerId, overlay, headLocked,
-                     noDepthBufferTesting, frameIndex, scale.x, scale.y, scale.z);
-  }
-
-  return result;
-}
-
 // Use actual menu activation; do not assume a scene name or rely on unknown
 // menu environment object hierarchies from EnvInfo.
+// This is the real Beat Saber post-level results panel; regular cleared
+// results and auto-retry transitions must not inherit a failed red outline.
+MAKE_HOOK_MATCH(ResultsViewController_DidActivate,
+                &::GlobalNamespace::ResultsViewController::DidActivate, void,
+                ::GlobalNamespace::ResultsViewController* self,
+                bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
+  ResultsViewController_DidActivate(self, firstActivation, addedToHierarchy,
+                                    screenSystemEnabling);
+  auto* results = self ? self->__cordl_internal_get__levelCompletionResults() : nullptr;
+  const int endState = results ?
+      static_cast<int>(results->__cordl_internal_get_levelEndStateType().value__) : -1;
+  const bool validFailedResults = endState == 2; // LevelEndStateType::Failed
+  if (!failureResultsPending || !validFailedResults ||
+      !outlineHealthFlashEnabled || inLevel) {
+    if (results && endState != 2) failureResultsPending = false;
+    return;
+  }
+  failureResultsPending = false;
+  failureResultsHoldActive = true;
+  failureResultsFadeActive = false;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+      "OUTLINE_RESULTS failed panel active; holding full red");
+  // The menu setting can be OFF. Enable SeeThrough just for the failed
+  // results view, respecting the player's original setting on departure.
+  EnterMenu();
+  if (EffectShouldRun()) {
+    ApplyEffectIfNeeded();
+    if (passthroughLayer && ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+  }
+}
+
+MAKE_HOOK_MATCH(ResultsViewController_DidDeactivate,
+                &::GlobalNamespace::ResultsViewController::DidDeactivate, void,
+                ::GlobalNamespace::ResultsViewController* self,
+                bool removedFromHierarchy, bool screenSystemDisabling) {
+  if (failureResultsHoldActive) {
+    failureResultsHoldActive = false;
+    failureResultsFadeActive = true;
+    failureResultsFadeStartedAt = std::chrono::steady_clock::now();
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+        "OUTLINE_RESULTS panel closed; fading full red to zero in %.2fs",
+        kFailureResultsFadeSeconds);
+  }
+  ResultsViewController_DidDeactivate(self, removedFromHierarchy,
+                                      screenSystemDisabling);
+}
+
 MAKE_HOOK_MATCH(MainMenuViewController_DidActivate, &::GlobalNamespace::MainMenuViewController::DidActivate, void,
                 ::GlobalNamespace::MainMenuViewController* self, bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
   MainMenuViewController_DidActivate(self, firstActivation, addedToHierarchy, screenSystemEnabling);
@@ -2096,9 +2355,7 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
   // Exact Beat Saber 1.45.3 characteristic values: 4 = 360Degree,
   // 5 = 90Degree. Other characteristics (including Standard) are untouched.
   rotationalBeatmapActive = false;
-  rotationalCharacteristic = -1;
   if (sceneData && sceneData->beatmapLevel) {
-    rotationalCharacteristic = static_cast<int>(sceneData->beatmapKey.characteristic);
     rotationalBeatmapActive =
         sceneData->beatmapKey.characteristic == ::GlobalNamespace::BeatmapCharacteristic::Degree90 ||
         sceneData->beatmapKey.characteristic == ::GlobalNamespace::BeatmapCharacteristic::Degree360;
@@ -2108,10 +2365,6 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
   } else {
     MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
   }
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "BEAT_LINE launched characteristic=%d rotational=%d passthroughAllowed=%d",
-                      rotationalCharacteristic, rotationalBeatmapActive,
-                      gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough());
   EnterLevel("GameplayCoreInstaller");
 }
 
@@ -2124,31 +2377,24 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
   auto sceneSetup = self->_sceneSetupData;
   gridEnvironmentName = sceneSetup ? ToStdString(sceneSetup->environmentSerializedName) : "";
   gridEnvironmentActive = gridEnvironmentName == "GridEnvironment";
-  if (gridEnvironmentName == "TutorialEnvironment") tutorialDiagnosticBudget = 8;
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "GRID_ENV detected scene=%s grid=%d inLevel=%d",
                       gridEnvironmentName.c_str(), gridEnvironmentActive, inLevel);
-  if (gridEnvironmentName == "TutorialEnvironment")
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TUTORIAL_DIAG scene_setup inLevel=%d inMenu=%d gameplaySetting=%d policyActive=%d policyAllowed=%d",
-                        inLevel, inMainMenu, gameplayPassthroughEnabled,
-                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough());
   EnvironmentSceneSetup_InstallBindings(self);
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
                       inLevel);
-  // Environment setup can finish before the old menu is unloaded. If the
-  // normal GameplayCoreInstaller fires it wins and clears the pending flag;
-  // otherwise the persistent ticker starts the alternative mode only after
-  // the menu hierarchy genuinely disappears.
+  // Environment setup precedes GameplayCoreInstaller during some level
+  // restarts, even after the menu scene has already disappeared. Do NOT enter
+  // fallback gameplay synchronously here: that would classify a modded map
+  // as Unknown, mark inLevel=true, and cause the real installer to be ignored.
+  // Give the normal installer priority; only the existing menu ticker may
+  // begin an alternative session after two consecutive menu-absent samples.
   if (!inLevel) {
-    if (!IsActualMenuSceneLoaded()) {
-      EnterLevel("EnvironmentSceneSetupFallback");
-    } else {
-      pendingAlternativeGameplay = true;
-      pendingAlternativeMenuAbsentSamples = 0;
-      AndroidInfo("LIFECYCLE alternate gameplay pending menu departure");
-    }
+    EnsureMenuTicker();
+    pendingAlternativeGameplay = true;
+    pendingAlternativeMenuAbsentSamples = 0;
+    AndroidInfo("LIFECYCLE gameplay setup deferred for installer or ticker fallback");
   }
   if (inLevel) {
     // Campaign Restart recreates EnvironmentSceneSetup while inLevel remains
@@ -2159,17 +2405,19 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
                         "LIFECYCLE environment setup in session=%d: refresh cleanup; oldSceneObjects=%zu oldHud=%zu oldCameras=%zu",
                         gameplaySessionId, hiddenSceneObjects.size(),
                         modifiedHudTransforms.size(), changedCameras.size());
+    AuditPassthroughOverlays("before-environment-refresh");
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
     changedCameras.clear();
-    ClearGridCubeRendererReferences("EnvironmentSceneSetup replaced scene");
+    ClearGridCubeRendererReferences();
     alternativeGameplayCleanupPasses = 0;
     alternativeGameplayCleanupAttempts = 0;
     gameplayFallbackTick = 0;
     ResetRingScanWindow();
     environmentCleanupDelayFrames = 3;
-    sceneRefreshPasses = 12;
+    sceneRefreshPasses = 0;
     ApplyEffectIfNeeded();
+    AuditPassthroughOverlays("after-environment-refresh");
   }
 }
 
@@ -2193,11 +2441,6 @@ MAKE_HOOK_MATCH(GridCube_Renderer_set_enabled, &::UnityEngine::Renderer::set_ena
   if (enabled && !restoringGridCubeRenderers && gridEnvironmentActive &&
       inLevel && EffectShouldRun() && IsTrackedGridCubeRenderer(self)) {
     enabled = false;
-    ++gridCubeEnableSuppressed;
-    if (gridCubeEnableSuppressed <= 8)
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "GRID_CUBE_BLOCK_REENABLE session=%d count=%d",
-                          gameplaySessionId, gridCubeEnableSuppressed);
   }
   GridCube_Renderer_set_enabled(self, enabled);
 }
@@ -2218,32 +2461,93 @@ MAKE_HOOK_MATCH(BeatLine_ManualUpdate, &::GlobalNamespace::BeatLine::ManualUpdat
   if (color.a <= 0.0f) return;
   color.a = 0.0f;
   bloomLight->set_color(color);
-  ++beatLineSuppressedUpdates;
-  if (beatLineSuppressionLogBudget-- > 0) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "BEAT_LINE suppressed visual characteristic=%d session=%d count=%d",
-                        rotationalCharacteristic, gameplaySessionId, beatLineSuppressedUpdates);
+}
+
+// Observe actual normalized energy loss rather than the kind of note event.
+// This also captures obstacle drain and bombs. Read the value on both sides of
+// Beat Saber's own update so no-fail or zero-change events don't fake damage.
+MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
+                &::GlobalNamespace::GameEnergyCounter::ProcessEnergyChange,
+                void, ::GlobalNamespace::GameEnergyCounter* self, float energyChange) {
+  if (!self || !outlineHealthFlashEnabled || !inLevel || !EffectShouldRun()) {
+    GameEnergyCounter_ProcessEnergyChange(self, energyChange);
+    return;
+  }
+
+  const float before = self->get_energy();
+  GameEnergyCounter_ProcessEnergyChange(self, energyChange);
+  const float after = self->get_energy();
+  if (!std::isfinite(before) || !std::isfinite(after)) return;
+
+  const auto now = std::chrono::steady_clock::now();
+  // Only the zero-energy crossing starts the death animation; subsequent
+  // energy callbacks cannot restart it or bring back the critical pulse.
+  if (!outlineDeathRampActive && !outlineDeathHoldActive &&
+      before > 0.0001f && after <= 0.0001f) {
+    outlineDeathRampFrom = EvaluateHealthOutlineRed(now);
+    outlineDeathRampStartedAt = now;
+    outlineDeathRampActive = true;
+    outlineDamageFlashActive = false;
+    outlineCriticalPulseActive = false;
+    outlineRecoveryFadeActive = false;
+    // Preserve just the intent until we know the game really shows a failed
+    // ResultsViewController. This survives ExitLevel's normal cleanup.
+    failureResultsPending = true;
+  }
+  if (outlineDeathRampActive || outlineDeathHoldActive) {
+    if (passthroughLayer && ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+    return;
+  }
+
+  const bool critical = after <= 0.35f;
+  if (critical && !outlineCriticalPulseActive) {
+    outlineCriticalPulseActive = true;
+    outlineCriticalPulseStartedAt = now;
+    outlineRecoveryFadeActive = false;
+  } else if (!critical && outlineCriticalPulseActive) {
+    // Capture the current (possibly combined) flash/pulse before stopping
+    // either so the recovery fade has no instant jump to black.
+    outlineRecoveryFadeFrom = EvaluateHealthOutlineRed(now);
+    outlineRecoveryFadeStartedAt = now;
+    outlineRecoveryFadeActive = outlineRecoveryFadeFrom > 0.0001f;
+    outlineCriticalPulseActive = false;
+    outlineDamageFlashActive = false;
+  }
+
+  if (after < before - 0.0001f) {
+    outlineDamageFlashActive = true;
+    outlineDamageFlashStartedAt = now;
+    outlineRecoveryFadeActive = false;
+  }
+
+  if (passthroughLayer &&
+      (outlineDamageFlashActive || outlineCriticalPulseActive ||
+       outlineRecoveryFadeActive)) {
+    if (ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
   }
 }
 
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::StandardLevelGameplayManager::Update, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   StandardLevelGameplayManager_Update(self);
 
-  if (environmentCleanupDelayFrames > 0 && --environmentCleanupDelayFrames == 0 && EffectShouldRun()) {
-    sceneRefreshPasses = 12;
-    ApplyEffectIfNeeded();
-  }
-
-  if (sceneRefreshPasses > 0) {
-    sceneRefreshPasses--;
-    if ((sceneRefreshPasses % 3) == 0) {
+  // One first pass when scene setup has settled; at most one later retry
+  // for delayed HUD/decorative spawns. Previously this did five complete
+  // hierarchy scans during the first 12 gameplay frames.
+  if (environmentCleanupDelayFrames > 0 && --environmentCleanupDelayFrames == 0) {
+    if (EffectShouldRun()) {
       ApplyEffectIfNeeded();
+      sceneRefreshPasses = 30;
     }
+  } else if (sceneRefreshPasses > 0 && --sceneRefreshPasses == 0 &&
+             EffectShouldRun()) {
+    ApplyEffectIfNeeded();
   }
 
   // Scan recently spawned rings only during the first second of each
   // environment load, then stop polling entirely. Restart reopens the window.
-  if (inLevel && gameplayPassthroughEnabled && RingScanWindowOpen()) {
+  if (inLevel && EffectShouldRun() && RingScanWindowOpen()) {
     ++ringScanTick;
     if ((ringScanTick % 30) == 0) HideGameplayTrackLaneRings();
   }
@@ -2252,51 +2556,40 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::Standar
                                                "StandardLevelGameplayManager_Update");
 }
 
-MAKE_HOOK_MATCH(StandardLevelGameplayManager_HandleSongDidFinish, &::GlobalNamespace::StandardLevelGameplayManager::HandleSongDidFinish, void,
-                ::GlobalNamespace::StandardLevelGameplayManager* self) {
-  // A completed song may leave gameplay rendered while the finish animation
-  // and results transition run. Do NOT restore scenery, disable OVR, or end
-  // MapPolicy before the game's original finish handler (which may submit scores).
-  if (inLevel && !songFinishPending) {
-    songFinishPending = true;
-    songFinishStartedAt = std::chrono::steady_clock::now();
-    songFinishOverlayTicks = 0;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "LEVEL_FINISH signaled session=%d passthrough=%d; defer cleanup until OnDestroy",
-                        gameplaySessionId, EffectShouldRun());
-  } else {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "LEVEL_FINISH duplicate_or_outside_level session=%d inLevel=%d pending=%d",
-                        gameplaySessionId, inLevel, songFinishPending);
-  }
+MAKE_HOOK_MATCH(StandardLevelGameplayManager_HandleSongDidFinish,
+                &::GlobalNamespace::StandardLevelGameplayManager::HandleSongDidFinish,
+                void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
+  // Keep the underlay during finish/results transition; teardown is OnDestroy.
+  if (inLevel) songFinishPending = true;
   StandardLevelGameplayManager_HandleSongDidFinish(self);
-  // Preserve the underlay through the finish callback; the ticker continues
-  // submission if StandardLevelGameplayManager.Update stops.
   if (inLevel && EffectShouldRun())
     SubmitOverlayLayerDirectly("LevelFinishCallback");
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LEVEL_FINISH callback returned session=%d inLevel=%d pending=%d",
-                      gameplaySessionId, inLevel, songFinishPending);
 }
 
-MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy, &::GlobalNamespace::StandardLevelGameplayManager::OnDestroy, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
-  AndroidInfo("EXIT_TRACE OnDestroy BEFORE cleanup");
-  // OnDestroy is the first normal teardown opportunity, not song finish.
-  // Preserve the existing freeze guard and restoration sequence.
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LEVEL_FINISH OnDestroy session=%d hadFinish=%d",
-                      gameplaySessionId, songFinishPending);
+MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy,
+                &::GlobalNamespace::StandardLevelGameplayManager::OnDestroy,
+                void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   FreezeGuard::Arm(gameplaySessionId);
-  ExitLevel("OnDestroy");
-  AndroidInfo("EXIT_TRACE OnDestroy BEFORE original");
+  // This is the only place that can arm the special overlay hold. Level-end
+  // state comes from Beat Saber's manager, not health-outline configuration.
+  // We don't know whether the failed level will auto-restart until its next
+  // destination appears; keep the layer alive temporarily and let EnterLevel
+  // reuse it, or EnterMenu turn it off normally.
+  const int gameState = self ? self->__cordl_internal_get__gameState().value__ : -1;
+  const int endState = self ? self->get_levelEndStateType().value__ : -1;
+  const bool failed = gameState == 5 || endState == 2;
+  const bool holdForPotentialRestart =
+      inLevel && failed && EffectShouldRun() && passthroughLayer &&
+      !IsActualMenuSceneLoaded();
+  failedRestartOverlayHoldPending = holdForPotentialRestart;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+      "FAILED_RESTART destroy session=%d gameState=%d endState=%d failed=%d hold=%d",
+      gameplaySessionId, gameState, endState, failed, holdForPotentialRestart);
+  ExitLevel("OnDestroy", false, holdForPotentialRestart);
   StandardLevelGameplayManager_OnDestroy(self);
-  AndroidInfo("EXIT_TRACE OnDestroy AFTER original");
 }
 
-// Loads the config from disk using our modInfo, then returns it for use
-// other config tools such as config-utils don't use this config, so it can be
-// removed if those are in use
-// Called at the early stages of game loading
+// Load persisted configuration before installing hooks.
 MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   AndroidInfo("setup entered");
   *info = modInfo.to_c();
@@ -2304,6 +2597,12 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
+  outlineEffectEnabled = getModConfig().OutlineEffect.GetValue();
+  outlineRed = std::clamp(getModConfig().OutlineRed.GetValue(), 0.0f, 1.0f);
+  outlineGreen = std::clamp(getModConfig().OutlineGreen.GetValue(), 0.0f, 1.0f);
+  outlineBlue = std::clamp(getModConfig().OutlineBlue.GetValue(), 0.0f, 1.0f);
+  outlineHealthFlashEnabled = getModConfig().OutlineHealthFlash.GetValue();
+  EnforceExclusiveOutlineConfig("setup");
   colorSettings.mode = static_cast<SeeThroughColor::Mode>(
       std::clamp(getModConfig().ColorMode.GetValue(), 0, 2));
   colorSettings.rgbRed = std::clamp(getModConfig().RgbRed.GetValue(), 0.0f, 2.0f);
@@ -2336,19 +2635,23 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   PaperLogger.info("Installing hooks...");
 
   INSTALL_HOOK(PaperLogger, MainMenuViewController_DidActivate);
+  INSTALL_HOOK(PaperLogger, ResultsViewController_DidActivate);
+  INSTALL_HOOK(PaperLogger, ResultsViewController_DidDeactivate);
   INSTALL_HOOK(PaperLogger, GameplayCoreInstaller_InstallBindings);
   INSTALL_HOOK(PaperLogger, EnvironmentSceneSetup_InstallBindings);
   INSTALL_HOOK(PaperLogger, GridCube_Renderer_set_enabled);
   INSTALL_HOOK(PaperLogger, GridCube_ColorWasSet);
   INSTALL_HOOK(PaperLogger, BeatLine_ManualUpdate);
+  INSTALL_HOOK(PaperLogger, GameEnergyCounter_ProcessEnergyChange);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_Update);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_HandleSongDidFinish);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_OnDestroy);
-  INSTALL_HOOK(PaperLogger, OVROverlay_CreateLayer);
-  INSTALL_HOOK(PaperLogger, OVROverlay_SubmitLayer);
   AndroidInfo("hooks installed");
 
   RegisterGameplaySetupToggle();
+  BSML::Register::RegisterMainMenu<
+      SeeThroughRuntime::CustomizationFlowCoordinator*>(
+      "SeeThrough", "Customize passthrough appearance");
 
   PaperLogger.info("Installed all hooks!");
   AndroidInfo("late_load completed");
