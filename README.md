@@ -1,4 +1,4 @@
-# SeeThrough 1.0.0 — Beat Saber Quest 1.45.3
+# SeeThrough
 
 SeeThrough brings real-world passthrough into native Quest Beat Saber
 (**1.45.3_30054**), based on the original Transparency mod by LazyCoder744.
