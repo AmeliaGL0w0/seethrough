@@ -20,7 +20,7 @@ SeeThrough brings real-world passthrough into native Quest Beat Saber
 
 ## Quest manifest requirements
 
-For contextual boundary switching, the repatched Beat Saber APK must include
+For boundary disabling/enabling, the repatched Beat Saber APK must include
 both:
 
 ```xml
