@@ -10,6 +10,9 @@ DECLARE_CONFIG(ModConfig) {
     CONFIG_VALUE(Brightness, float, "brightness", 0.0f);
     CONFIG_VALUE(Contrast, float, "contrast", 0.0f);
     CONFIG_VALUE(OutlineEffect, bool, "outline_effect", false); // independent experimental edge rendering
+    CONFIG_VALUE(OutlineRed, float, "outline_red", 0.04f);
+    CONFIG_VALUE(OutlineGreen, float, "outline_green", 0.62f);
+    CONFIG_VALUE(OutlineBlue, float, "outline_blue", 0.76f);
     CONFIG_VALUE(Saturation, float, "saturation", -0.50f); // legacy key, ignored by LUT
     CONFIG_VALUE(ColorMode, int, "color_mode", 0);
     CONFIG_VALUE(RgbRed, float, "rgb_red", 1.0f);
