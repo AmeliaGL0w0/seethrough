@@ -145,8 +145,6 @@ int beatLineSuppressedUpdates = 0;
 int beatLineSuppressionLogBudget = 4;
 bool bsmlRegistered = false;
 int sceneRefreshPasses = 0;
-int tutorialCleanupLogBudget = 4;
-int tutorialDiagnosticBudget = 8;
 bool passthroughUnsupportedLogged = false;
 bool passthroughInitRequestedLogged = false;
 bool passthroughPendingLogged = false;
@@ -935,7 +933,6 @@ void ApplyEnvironmentAndHudLayout() {
   std::vector<Transform*> environmentRoots;
   children.reserve(transforms.size());
   names.reserve(transforms.size());
-  int namedEnvironment = 0, namedFloor = 0, namedTutorial = 0;
 
   for (auto transform : transforms) {
     if (!transform) continue;
@@ -943,9 +940,7 @@ void ApplyEnvironmentAndHudLayout() {
     names.emplace(transform, name);
     children[transform->get_parent()].push_back(transform);
     if (IsHudRootName(name)) hudCandidates.push_back(transform);
-    if (name == "Environment") { environmentRoots.push_back(transform); ++namedEnvironment; }
-    if (name == "Floor") ++namedFloor;
-    if (name == "TutorialEnvironment") ++namedTutorial;
+    if (name == "Environment") environmentRoots.push_back(transform);
     if (IsGameplayUIName(name)) {
       // Equivalent to ContainsGameplayUI(), but mark each ancestor once rather
       // than scanning the complete scene for each environment branch.
@@ -968,12 +963,6 @@ void ApplyEnvironmentAndHudLayout() {
     auto it = children.find(parent);
     return it == children.end() ? empty : it->second;
   };
-
-  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TUTORIAL_DIAG scan transforms=%zu environmentRoots=%d floorObjects=%d tutorialRoots=%d",
-                        transforms.size(), namedEnvironment, namedFloor, namedTutorial);
-  }
 
   int hudRoots = 0, hudParts = 0, objectsHidden = 0;
   for (auto candidate : hudCandidates) {
@@ -1071,18 +1060,7 @@ void ApplyEnvironmentAndHudLayout() {
       else if (name == "PlayersPlace") hasPlayersPlace = true;
     }
     const bool tutorialByHierarchy = hasFloor && hasBackColumns && hasPlayersPlace;
-    if (!hasFloor || (!tutorialByScene && !tutorialByHierarchy)) {
-      if (tutorialByScene && tutorialCleanupLogBudget > 0) {
-        --tutorialCleanupLogBudget;
-        __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                            "TUTORIAL_CLEANUP_PROBE skipped root children=%zu floor=%d backColumns=%d playersPlace=%d scene=%s",
-                            directChildren.size(), hasFloor, hasBackColumns, hasPlayersPlace,
-                            gridEnvironmentName.c_str());
-      }
-      continue;
-    }
-    int tutorialHidden = 0;
-    int tutorialPreserved = 0;
+    if (!hasFloor || (!tutorialByScene && !tutorialByHierarchy)) continue;
     static constexpr std::array<std::string_view, 9> tutorialKeep = {
         "SceneSetup", "DecoratorContext", "Floor", "LightWithIdManager",
         "FakeMirrorSettings", "BakedReflectionProbeInstaller",
@@ -1090,18 +1068,12 @@ void ApplyEnvironmentAndHudLayout() {
     for (auto child : directChildren) {
       const auto& name = nameOf(child);
       if (std::find(tutorialKeep.begin(), tutorialKeep.end(), std::string_view(name)) != tutorialKeep.end() ||
-          uiContainingBranches.count(child) != 0) {
-        ++tutorialPreserved;
-        continue;
-      }
+          uiContainingBranches.count(child) != 0) continue;
       auto go = child->get_gameObject();
       if (!go || !go->get_activeSelf()) continue;
       hiddenSceneObjects.push_back(go);
       go->SetActive(false);
-      ++tutorialHidden;
-      if (tutorialCleanupLogBudget > 0)
-        __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                            "TUTORIAL_CLEANUP_HIDE object=%s", name.c_str());
+
     }
     if (floorTransform) {
       for (auto floorChild : childrenOf(floorTransform)) {
@@ -1110,16 +1082,8 @@ void ApplyEnvironmentAndHudLayout() {
         if (go && go->get_activeSelf()) {
           hiddenSceneObjects.push_back(go);
           go->SetActive(false);
-          ++tutorialHidden;
         }
       }
-    }
-    if (tutorialCleanupLogBudget > 0) {
-      --tutorialCleanupLogBudget;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "TUTORIAL_CLEANUP scene=%s byScene=%d byHierarchy=%d hidden=%d preserved=%d children=%zu floor=mirror-only",
-                          gridEnvironmentName.c_str(), tutorialByScene,
-                          tutorialByHierarchy, tutorialHidden, tutorialPreserved, directChildren.size());
     }
     break;
   }
@@ -1581,25 +1545,12 @@ bool EnsurePassthroughLayer() {
 }
 
 void ApplyEffectIfNeeded() {
-  if (gridEnvironmentName == "TutorialEnvironment" && tutorialDiagnosticBudget > 0) {
-    --tutorialDiagnosticBudget;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TUTORIAL_DIAG apply_effect inLevel=%d inMenu=%d gameplaySetting=%d menuSetting=%d policyActive=%d policyAllowed=%d effect=%d delay=%d overlay=%d",
-                        inLevel, inMainMenu, gameplayPassthroughEnabled, menuPassthroughEnabled,
-                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough(),
-                        EffectShouldRun(), environmentCleanupDelayFrames, passthroughLayer ? 1 : 0);
-  }
   if (!EffectShouldRun()) {
     SetGameplayMenuFeetVisible(false);
     return;
   }
 
-  if (!EnsurePassthroughLayer()) {
-    if (gridEnvironmentName == "TutorialEnvironment")
-      __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                          "TUTORIAL_DIAG blocked_waiting_for_passthrough_layer");
-    return;
-  }
+  if (!EnsurePassthroughLayer()) return;
 
   // Transparent clearing is part of passthrough compositing, not environment
   // removal. The EnvInfo-scoped object deactivation below is the only removal path.
@@ -1682,13 +1633,6 @@ void EnterLevel(char const* source) {
   failureResultsPending = false;
   failureResultsHoldActive = false;
   failureResultsFadeActive = false;
-  tutorialCleanupLogBudget = 4;
-  tutorialDiagnosticBudget = 8;
-  if (gridEnvironmentName == "TutorialEnvironment")
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TUTORIAL_DIAG enter_level source=%s gameplaySetting=%d policyActive=%d policyAllowed=%d menu=%d",
-                        source, gameplayPassthroughEnabled,
-                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough(), inMainMenu);
   songFinishPending = false;
   songFinishOverlayTicks = 0;
   ClearGridCubeRendererReferences("EnterLevel");
@@ -2440,15 +2384,9 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
   auto sceneSetup = self->_sceneSetupData;
   gridEnvironmentName = sceneSetup ? ToStdString(sceneSetup->environmentSerializedName) : "";
   gridEnvironmentActive = gridEnvironmentName == "GridEnvironment";
-  if (gridEnvironmentName == "TutorialEnvironment") tutorialDiagnosticBudget = 8;
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "GRID_ENV detected scene=%s grid=%d inLevel=%d",
                       gridEnvironmentName.c_str(), gridEnvironmentActive, inLevel);
-  if (gridEnvironmentName == "TutorialEnvironment")
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TUTORIAL_DIAG scene_setup inLevel=%d inMenu=%d gameplaySetting=%d policyActive=%d policyAllowed=%d",
-                        inLevel, inMainMenu, gameplayPassthroughEnabled,
-                        MapPolicy::IsGameplayPolicyActive(), MapPolicy::AllowsPassthrough());
   EnvironmentSceneSetup_InstallBindings(self);
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
