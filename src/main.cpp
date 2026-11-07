@@ -1815,6 +1815,21 @@ void RegisterGameplaySetupToggle() {
               });
           if (menuToggle) menuToggle->get_gameObject()->set_name("SeeThroughMenuToggle");
 
+          // Gameplay policy belongs next to the gameplay/menu toggles rather
+          // than in the standalone appearance customization panel.
+          auto mapOverrideToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Allow Passthrough on Modded Maps",
+              getModConfig().AllowProtectedMaps.GetValue(), [](bool value) {
+                getModConfig().AllowProtectedMaps.SetValue(value);
+                MapPolicy::SetOverride(value);
+              });
+          if (mapOverrideToggle) {
+            mapOverrideToggle->get_gameObject()->set_name("SeeThroughModdedMapOverrideToggle");
+            BSML::Lite::AddHoverHint(mapOverrideToggle->get_transform(),
+                "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
+          }
+
+
         },
         BSML::MenuType::All);
   } catch (...) {
@@ -1856,17 +1871,6 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
           };
           addSpacer(9.0f);
 
-          auto mapOverrideToggle = BSML::Lite::CreateToggle(
-              settingsParent, "Allow Passthrough on Modded Maps",
-              getModConfig().AllowProtectedMaps.GetValue(), [](bool value) {
-                getModConfig().AllowProtectedMaps.SetValue(value);
-                MapPolicy::SetOverride(value);
-              });
-          if (mapOverrideToggle) {
-            mapOverrideToggle->get_gameObject()->set_name("SeeThroughModdedMapOverrideToggle");
-            BSML::Lite::AddHoverHint(mapOverrideToggle->get_transform(),
-                "Allow passthrough on maps that need visual mods. Scores are disabled on required-mod maps; Chroma suggestions keep scores enabled.");
-          }
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.
