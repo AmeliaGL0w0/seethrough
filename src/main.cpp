@@ -288,6 +288,13 @@ std::vector<::UnityW<::UnityEngine::GameObject>> hiddenMenuObjects;
 int menuDiscoveryLogBudget = 36;
 bool menuHierarchyDumped = false;
 ::UnityW<::UnityEngine::GameObject> menuTickerObject;
+// Only this isolated prefab may cross from the menu to gameplay. The source
+// stays part of the vanilla menu, with its version labels fully preserved.
+::UnityW<::UnityEngine::GameObject> gameplayMenuFeetCopy;
+::UnityW<::UnityEngine::Transform> menuFeetSourceTransform;
+::UnityW<::UnityEngine::Transform> menuFeetOriginalParent;
+bool menuFeetSourceReparented = false;
+int menuFeetSearchBudget = 3;
 int menuTickerFrames = 0;
 int menuOverlayRetryFrames = 0;
 int menuOverlayRetryCycles = 0;
@@ -1497,12 +1504,134 @@ void DumpMenuGeometryOnce() {
                       total, likelyTotal, likelyPrinted, otherPrinted);
 }
 
+// Cache a standalone copy of the exact MenuFeet object, not the surrounding
+// MenuEnvironmentCore or other menu decoration branches. A dormant persistent
+// clone keeps its original mesh/materials even when the menu scene unloads.
+void CacheGameplayMenuFeet() {
+  if (gameplayMenuFeetCopy || menuFeetSearchBudget <= 0) return;
+  auto source = ::UnityEngine::GameObject::Find(::StringW("MenuFeet"));
+  if (!source) {
+    // Inactive parents can hide the source from GameObject.Find. This fallback
+    // scan has a strict budget and never runs on the rendering thread.
+    --menuFeetSearchBudget;
+    auto transforms =
+        ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
+    for (auto t : transforms) {
+      if (t && ObjectName(t) == "MenuFeet") {
+        source = t->get_gameObject();
+        break;
+      }
+    }
+  }
+  if (!source) {
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_FEET source not yet found; attemptsLeft=%d",
+                        menuFeetSearchBudget);
+    return;
+  }
+  menuFeetSourceTransform = source->get_transform();
+  // Clone the whole subtree first; then strip version-related descendants ONLY
+  // from the in-game copy. The original and its labels stay untouched.
+  auto copy = ::UnityEngine::Object::Instantiate<::UnityEngine::GameObject*>(
+      static_cast<::UnityEngine::GameObject*>(source));
+  if (!copy) {
+    __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                        "MENU_FEET failed to instantiate standalone gameplay copy");
+    return;
+  }
+  copy->SetActive(false);
+  copy->set_name(::StringW("SeeThroughGameplayMenuFeet"));
+  auto copyTransform = copy->get_transform();
+  if (copyTransform && menuFeetSourceTransform) {
+    // The copy has no parent; preserve the source's apparent scene scale.
+    copyTransform->set_position(menuFeetSourceTransform->get_position());
+    copyTransform->set_rotation(menuFeetSourceTransform->get_rotation());
+    copyTransform->set_localScale(menuFeetSourceTransform->get_lossyScale());
+    std::vector<::UnityEngine::Transform*> stack{copyTransform};
+    int excluded = 0;
+    while (!stack.empty()) {
+      auto node = stack.back();
+      stack.pop_back();
+      if (node != copyTransform) {
+        const auto lower = ToLower(ObjectName(node));
+        if (lower.find("version") != std::string::npos ||
+            lower.find("buildnumber") != std::string::npos) {
+          auto excludedObject = node->get_gameObject();
+          if (excludedObject) {
+            excludedObject->SetActive(false);
+            ::UnityEngine::Object::Destroy(excludedObject);
+            ++excluded;
+          }
+          continue; // Destroying a version parent also removes its children.
+        }
+      }
+      for (int i = 0, n = node->get_childCount(); i < n; ++i) {
+        auto child = node->GetChild(i);
+        if (child) stack.push_back(child);
+      }
+    }
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_FEET gameplay clone created versionSubtreesRemoved=%d",
+                        excluded);
+  }
+  ::UnityEngine::Object::DontDestroyOnLoad(copy);
+  gameplayMenuFeetCopy = copy;
+}
+
+void SetGameplayMenuFeetVisible(bool visible) {
+  if (!gameplayMenuFeetCopy) return;
+  if (gameplayMenuFeetCopy->get_activeSelf() != visible) {
+    gameplayMenuFeetCopy->SetActive(visible);
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "MENU_FEET gameplayCopy visible=%d", visible);
+  }
+}
+
+// The menu cleanup allowlist can hide an ancestor of MenuFeet (not just the
+// MenuFeet object itself). Temporarily detach the ORIGINAL to the safe menu
+// Wrapper, keeping its world transform unchanged. No other child comes along.
+void PreserveOriginalMenuFeet() {
+  if (!menuFeetSourceTransform || menuFeetSourceReparented) return;
+  auto source = static_cast<::UnityEngine::Transform*>(menuFeetSourceTransform);
+  bool wouldBeHidden = false;
+  for (auto ancestor = source->get_parent(); ancestor;
+       ancestor = ancestor->get_parent()) {
+    if (IsTestedMenuCleanupPath(MenuObjectPath(ancestor))) {
+      wouldBeHidden = true;
+      break;
+    }
+  }
+  if (!wouldBeHidden) return;
+  auto wrapper = ::UnityEngine::GameObject::Find(::StringW("Wrapper"));
+  if (!wrapper || !wrapper->get_transform()) {
+    __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                        "MENU_FEET cannot protect source: menu Wrapper unavailable");
+    return;
+  }
+  menuFeetOriginalParent = source->get_parent();
+  source->SetParent(wrapper->get_transform(), true);
+  menuFeetSourceReparented = true;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                      "MENU_FEET protected original from parent scene cleanup");
+}
+
+void RestoreOriginalMenuFeetParent() {
+  if (menuFeetSourceReparented && menuFeetSourceTransform &&
+      menuFeetOriginalParent) {
+    menuFeetSourceTransform->SetParent(menuFeetOriginalParent, true);
+  }
+  menuFeetSourceReparented = false;
+  menuFeetOriginalParent = nullptr;
+}
+
 void ApplyMenuDecorationsCleanup() {
   // A failed-results override explicitly requests passthrough for this panel.
   // Only clean previously tested menu paths while it is visible/fading.
   if (inLevel || !inMainMenu ||
       !(menuPassthroughEnabled || failureResultsHoldActive ||
         failureResultsFadeActive)) return;
+  CacheGameplayMenuFeet();
+  PreserveOriginalMenuFeet();
   DumpMenuGeometryOnce();
   const auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
   int disabled = 0;
@@ -1572,6 +1701,7 @@ void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
     ++restored;
   }
   hiddenMenuObjects.swap(deferred);
+  if (!deferMenuCore && !inLevel) RestoreOriginalMenuFeetParent();
   if (restored || !hiddenMenuObjects.empty()) {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "MENU_CLEANUP restore restored=%d deferred=%zu",
@@ -1785,6 +1915,7 @@ void ApplyEffectIfNeeded() {
                         EffectShouldRun(), environmentCleanupDelayFrames, passthroughLayer ? 1 : 0);
   }
   if (!EffectShouldRun()) {
+    SetGameplayMenuFeetVisible(false);
     return;
   }
 
@@ -1799,6 +1930,7 @@ void ApplyEffectIfNeeded() {
   // removal. The EnvInfo-scoped object deactivation below is the only removal path.
   MakeCameraClearsTransparent(!inLevel);
   if (inLevel) {
+    SetGameplayMenuFeetVisible(true);
     // Original gameplay behavior, including Glass Desert's HUD exemption.
     if (environmentCleanupDelayFrames == 0) ApplyEnvironmentAndHudLayout();
   } else {
@@ -1811,6 +1943,7 @@ void ApplyEffectIfNeeded() {
 }
 
 void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel = false) {
+  SetGameplayMenuFeetVisible(false);
   // When Campaign returns without StandardLevelGameplayManager exit hooks,
   // by the time the menu is detected the gameplay scene has already unloaded.
   // UnityW wrapper pointer checks are not sufficient to safely call SetActive
@@ -1863,6 +1996,14 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  // Capture while the menu still exists, before disabling or unloading it.
+  CacheGameplayMenuFeet();
+  // The source belongs to the outgoing menu. Never dereference these scene
+  // references after a level transition destroys that scene.
+  menuFeetSourceTransform = nullptr;
+  menuFeetOriginalParent = nullptr;
+  menuFeetSourceReparented = false;
+  menuFeetSearchBudget = 3;
   // Never carry a failed results panel (or its fade) into another level.
   failureResultsPending = false;
   failureResultsHoldActive = false;
@@ -2004,6 +2145,8 @@ void EnterMenu() {
   FreezeGuard::Cancel("EnterMenu");
   if (inLevel) return;
   EnsureMenuTicker();
+  CacheGameplayMenuFeet();
+  SetGameplayMenuFeetVisible(false);
   const bool enteringMenuScene = !inMainMenu;
   // Only restore a core deferred for the gameplay transition when we
   // actually enter the menu; UI navigation must not toggle scenery.
@@ -2166,7 +2309,7 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
             if (!outlineToggleGroup)
               outlineToggleGroup = toggleObject->AddComponent<::UnityEngine::CanvasGroup*>();
             BSML::Lite::AddHoverHint(outlineToggle->get_transform(),
-                "Use custom RGB outlines. Mutually exclusive with health-reactive outlines; brightness and contrast stay adjustable.");
+                "Use custom RGB outlines. Mutually exclusive with health-reactive outlines.");
           }
           // Independent edge color controls; no interaction with the existing
           // RGB/HSL/HSV feed tint or brightness/contrast slider values.
@@ -2225,8 +2368,7 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
             if (!outlineHealthToggleGroup)
               outlineHealthToggleGroup = toggleObject->AddComponent<::UnityEngine::CanvasGroup*>();
             BSML::Lite::AddHoverHint(healthFlashToggle->get_transform(),
-                "Flash red on energy loss, pulse between 0.2 and 0.65 at 35% energy or below, "
-                "fade out on recovery, and ramp to full red upon reaching zero energy. "
+                "Flash red on health loss and pulse red when health is low. "
                 "Mutually exclusive with custom RGB outlines.");
           }
           RefreshOutlineModeControls();
@@ -2490,6 +2632,7 @@ void SeeThroughRuntime::MenuTicker::Update() {
   // needed to identify nonstandard gameplay starts and restore state.
   if (++menuTickerFrames % 12 == 0) {
     const bool menuLoaded = IsActualMenuSceneLoaded();
+    if (menuLoaded && !gameplayMenuFeetCopy) CacheGameplayMenuFeet();
     if (menuLoaded != menuSceneLoadedLastReported) {
       menuSceneLoadedLastReported = menuLoaded;
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
