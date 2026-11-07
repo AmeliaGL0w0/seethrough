@@ -2346,18 +2346,17 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
                       inLevel);
-  // Environment setup can finish before the old menu is unloaded. If the
-  // normal GameplayCoreInstaller fires it wins and clears the pending flag;
-  // otherwise the persistent ticker starts the alternative mode only after
-  // the menu hierarchy genuinely disappears.
+  // Environment setup precedes GameplayCoreInstaller during some level
+  // restarts, even after the menu scene has already disappeared. Do NOT enter
+  // fallback gameplay synchronously here: that would classify a modded map
+  // as Unknown, mark inLevel=true, and cause the real installer to be ignored.
+  // Give the normal installer priority; only the existing menu ticker may
+  // begin an alternative session after two consecutive menu-absent samples.
   if (!inLevel) {
-    if (!IsActualMenuSceneLoaded()) {
-      EnterLevel("EnvironmentSceneSetupFallback");
-    } else {
-      pendingAlternativeGameplay = true;
-      pendingAlternativeMenuAbsentSamples = 0;
-      AndroidInfo("LIFECYCLE alternate gameplay pending menu departure");
-    }
+    EnsureMenuTicker();
+    pendingAlternativeGameplay = true;
+    pendingAlternativeMenuAbsentSamples = 0;
+    AndroidInfo("LIFECYCLE gameplay setup deferred for installer or ticker fallback");
   }
   if (inLevel) {
     // Campaign Restart recreates EnvironmentSceneSetup while inLevel remains
