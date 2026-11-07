@@ -172,6 +172,9 @@ int directOverlaySubmitFrameIndex = 0;
 int directOverlaySubmitLogsRemaining = 60;
 bool passthroughStyleLogged = false;
 SeeThroughColor::Settings colorSettings{};
+// Independent Meta passthrough edge highlighting. Keep LUT brightness and
+// contrast editable during tuning; no forced/temporary value overrides.
+bool outlineEffectEnabled = false;
 // BSML's scrollable settings container lays out direct children correctly.
  // Nested VerticalLayoutGroups did not reserve height and made all sliders overlap.
  // Keep the individual slider GameObjects as direct rows; only toggle their visibility.
@@ -284,9 +287,22 @@ void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "T
 
 void ApplyPassthroughVisualStyle() {
   if (!passthroughLayer) return;
-  // Alpha.5 uses one combined OVR passthrough LUT for RGB/HSL/HSV plus
-  // brightness and contrast. All modes render with full opacity.
+  // Our first approximation of a cyan-on-dark outline: use Meta's supported
+  // reconstructed-passthrough edge highlighting instead of reading/extracting
+  // the raw camera frame or copying another application's implementation.
+  // Keep the existing LUT, opacity and user-controlled brightness/contrast
+  // untouched so the user can tune the dark background independently.
   SeeThroughColor::Apply(passthroughLayer);
+  if (passthroughLayer->get_edgeRenderingEnabled() != outlineEffectEnabled) {
+    passthroughLayer->set_edgeRenderingEnabled(outlineEffectEnabled);
+    if (outlineEffectEnabled) {
+      passthroughLayer->set_edgeColor(::UnityEngine::Color(0.04f, 0.62f, 0.76f, 1.0f));
+    }
+    passthroughLayer->SetStyleDirty();
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+                        "OUTLINE_STYLE enabled=%d brightness=%.2f contrast=%.2f",
+                        outlineEffectEnabled, colorSettings.brightness, colorSettings.contrast);
+  }
 }
 
 void LogPassthroughRuntimeState(char const* context) {
@@ -1935,6 +1951,21 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
           };
           addSpacer(9.0f);
 
+          auto outlineToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Outline Effect", outlineEffectEnabled, [](bool enabled) {
+                outlineEffectEnabled = enabled;
+                getModConfig().OutlineEffect.SetValue(enabled);
+                if (EffectShouldRun() && passthroughLayer) {
+                  ApplyPassthroughVisualStyle();
+                  passthroughLayer->SyncToOverlay();
+                }
+              });
+          if (outlineToggle) {
+            outlineToggle->get_gameObject()->set_name("SeeThroughOutlineEffectToggle");
+            BSML::Lite::AddHoverHint(outlineToggle->get_transform(),
+                "Highlight real-world edges in teal. Brightness and contrast remain adjustable for tuning.");
+          }
+          addSpacer(6.0f);
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.
@@ -2481,6 +2512,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   getModConfig().Init(modInfo);
   gameplayPassthroughEnabled = ReadEnabledConfig();
   menuPassthroughEnabled = getModConfig().MenuEnabled.GetValue();
+  outlineEffectEnabled = getModConfig().OutlineEffect.GetValue();
   colorSettings.mode = static_cast<SeeThroughColor::Mode>(
       std::clamp(getModConfig().ColorMode.GetValue(), 0, 2));
   colorSettings.rgbRed = std::clamp(getModConfig().RgbRed.GetValue(), 0.0f, 2.0f);
