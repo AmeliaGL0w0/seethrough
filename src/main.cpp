@@ -374,12 +374,12 @@ constexpr float kOutlineRecoveryFadeDuration = 0.80f;
 constexpr float kOutlineDeathRampDuration = 0.40f;
 
 // Seamless linear triangle pulse: no return to black while energy is critical.
-// t=0.00: 0.45, t=0.50: 0.65, t=1.00: 0.45, repeating.
+// t=0.00: 0.20, t=0.50: 0.65, t=1.00: 0.20, repeating.
 float CriticalPulseRed(double elapsed) {
   const float t = static_cast<float>(
       std::fmod(std::max(0.0, elapsed), 1.0));
-  if (t < 0.50f) return 0.45f + 0.20f * (t / 0.50f);
-  return 0.65f - 0.20f * ((t - 0.50f) / 0.50f);
+  if (t < 0.50f) return 0.20f + 0.45f * (t / 0.50f);
+  return 0.65f - 0.45f * ((t - 0.50f) / 0.50f);
 }
 
 // Calculate the currently visible health red before switching animation
@@ -2225,7 +2225,7 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
             if (!outlineHealthToggleGroup)
               outlineHealthToggleGroup = toggleObject->AddComponent<::UnityEngine::CanvasGroup*>();
             BSML::Lite::AddHoverHint(healthFlashToggle->get_transform(),
-                "Flash red on energy loss, pulse between 0.45 and 0.65 at 35% energy or below, "
+                "Flash red on energy loss, pulse between 0.2 and 0.65 at 35% energy or below, "
                 "fade out on recovery, and ramp to full red upon reaching zero energy. "
                 "Mutually exclusive with custom RGB outlines.");
           }
