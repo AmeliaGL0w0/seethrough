@@ -1414,24 +1414,25 @@ void SetPassthroughVisible(bool visible) {
     return;
   }
 
-  // Keep the ONE persistent OVRPassthroughLayer and its auxiliary OVROverlay
-  // enabled across menu/gameplay transitions. Deactivating its GameObject
-  // invokes OVRPassthroughLayer.OnDisable(), destroys the auxiliary overlay,
-  // and OnEnable() then creates another; the old beginCameraRendering callback
-  // can outlive the destroyed Unity component. Hide the layer instead.
-  // Update hidden on both objects before disabling Meta passthrough itself.
+  // The managed OVRPassthroughLayer/OVROverlay and native passthrough layer
+  // must share a lifetime. Calling UpdateInsightPassthrough(false) while this
+  // overlay stays alive destroys its native layer, leaving a nonzero but
+  // invalid ID (confirmed by OVRPlugin in the #209 headset log). Only hide
+  // the overlay during scene transitions; do not shut down the Meta session.
+  // If no native session has been requested yet, initialize it before showing.
+  if (visible && !ovrManagerPassthroughRequested)
+    SetOvrManagerPassthroughEnabled(true);
   passthroughLayer->__cordl_internal_set_hidden(!visible);
   auto overlayForVisibility = passthroughLayer->__cordl_internal_get_passthroughOverlay();
   if (overlayForVisibility)
     overlayForVisibility->__cordl_internal_set_hidden(!visible);
   passthroughLayer->SyncToOverlay();
 
-  // Only activation on first use; never call SetActive(false) during normal
-  // transitions. This avoids destroying/recreating overlay callback owners.
+  // Only activate on first use; disabling the GameObject recreates the
+  // auxiliary OVROverlay and risks a stale camera-rendering subscription.
   auto gameObject = passthroughLayer->get_gameObject();
   if (gameObject && !gameObject->get_activeSelf())
     gameObject->SetActive(true);
-  SetOvrManagerPassthroughEnabled(visible);
 
   if (visible) {
     passthroughLayer->set_enabled(true);
