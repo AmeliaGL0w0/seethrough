@@ -7,6 +7,10 @@
 namespace MapPolicy {
 void Initialize(bool overrideEnabled, void (*statusChanged)());
 void SetOverride(bool enabled);
+// Side-effect-free preview for settings applied before GameplayCoreInstaller
+// finishes; uses exactly the same map protection policy as BeginGameplay.
+bool AllowsPassthroughForLaunchedBeatmap(GlobalNamespace::BeatmapKey const& key,
+                                         bool isCustom);
 void BeginGameplay(GlobalNamespace::BeatmapKey const& key, bool isCustom, bool gameplayEnabled);
 void BeginAlternativeGameplay(bool gameplayEnabled);
 // Only call after checking the exact tutorial scene AND a live TutorialController.
