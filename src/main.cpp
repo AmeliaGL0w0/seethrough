@@ -1422,36 +1422,11 @@ void SetPassthroughVisible(bool visible) {
   // If no native session has been requested yet, initialize it before showing.
   if (visible && !ovrManagerPassthroughRequested)
     SetOvrManagerPassthroughEnabled(true);
-
-  // OverlayType is fixed when the Meta compositor creates its native layer.
-  // Changing it to None after creation did not hide passthrough on Quest.
-  // Keep the persistent Underlay and Meta session alive, but fade the native
-  // passthrough texture to fully transparent on OFF. This setting is designed
-  // to change at runtime; SeeThroughColor::Apply restores 1.0 on ON.
-  passthroughLayer->__cordl_internal_set_overlayType(
-      ::GlobalNamespace::OVROverlay_OverlayType::Underlay);
-  passthroughLayer->set_textureOpacity(visible ? 1.0f : 0.0f);
-  if (!visible) passthroughLayer->set_edgeRenderingEnabled(false);
   passthroughLayer->__cordl_internal_set_hidden(!visible);
   auto overlayForVisibility = passthroughLayer->__cordl_internal_get_passthroughOverlay();
-  if (overlayForVisibility) {
+  if (overlayForVisibility)
     overlayForVisibility->__cordl_internal_set_hidden(!visible);
-    overlayForVisibility->__cordl_internal_set_currentOverlayType(
-        ::GlobalNamespace::OVROverlay_OverlayType::Underlay);
-  }
-  passthroughLayer->SetStyleDirty();
   passthroughLayer->SyncToOverlay();
-  // Force one style flush so OFF works immediately, even without a scene change.
-  if (!visible) passthroughLayer->LateUpdate();
-  static int lastLoggedVisibility = -1;
-  if (lastLoggedVisibility != static_cast<int>(visible)) {
-    lastLoggedVisibility = visible ? 1 : 0;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-        "PASSTHROUGH_VISIBILITY requested=%d opacity=%.2f hidden=%d overlayId=%d sceneEnabled=%d",
-        visible, passthroughLayer->get_textureOpacity(), !visible,
-        overlayForVisibility ? overlayForVisibility->get_layerId() : 0,
-        EffectShouldRun());
-  }
 
   // Only activate on first use; disabling the GameObject recreates the
   // auxiliary OVROverlay and risks a stale camera-rendering subscription.
@@ -1789,14 +1764,7 @@ void EnterMenu() {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
   }
-  if (EffectShouldRun()) {
-    ApplyEffectIfNeeded();
-  } else if (enteringMenuScene && passthroughLayer) {
-    // A gameplay->menu transition can recreate menu cameras after the level
-    // already hid the persistent underlay. Reapply the visual OFF state once
-    // the destination menu exists, without stopping the native XR session.
-    SetPassthroughVisible(false);
-  }
+  if (EffectShouldRun()) ApplyEffectIfNeeded();
 }
 
 // Recovery shared by menu ticker and settings callbacks. Campaign (or other
