@@ -158,6 +158,12 @@ bool lastOvrManagerTarget = false;
 bool passthroughLayerLifecycleForced = false;
 int passthroughLayerStateLogsRemaining = 8;
 bool ovrManagerLookupLogged = false;
+// Meta Contextual Boundary API request state. Never suppress until an
+// actual SeeThrough passthrough layer has submitted successfully.
+bool boundarySuppressionDesired = false;
+bool boundarySuppressionConfirmed = true;
+std::chrono::steady_clock::time_point boundaryLastRequest{};
+int boundaryFailureLogBudget = 8;
 bool cameraRigLookupLogged = false;
 int directOverlayCreateAttemptsRemaining = 24;
 int overlayCreateHookLogsRemaining = 8;
@@ -462,6 +468,49 @@ void TryCreateOverlayLayerDirectly(char const* context) {
   }
 }
 
+void RequestBoundarySuppression(bool suppress, char const* context) {
+  const bool stateChanged = boundarySuppressionDesired != suppress;
+  if (stateChanged) {
+    boundarySuppressionDesired = suppress;
+    boundarySuppressionConfirmed = false;
+  }
+
+  // Keep OVRManager's requested state consistent with its passthrough layer.
+  // On some Beat Saber Quest scenes OVRManager.instance is absent, so this
+  // field alone is not sufficient: also use the underlying OVRPlugin API.
+  auto manager = FindOvrManager();
+  if (manager) {
+    manager->__cordl_internal_set_shouldBoundaryVisibilityBeSuppressed(suppress);
+  }
+
+  if (boundarySuppressionConfirmed) return;
+  const auto now = std::chrono::steady_clock::now();
+  if (!stateChanged && now - boundaryLastRequest < std::chrono::seconds(1))
+    return;
+  boundaryLastRequest = now;
+
+  try {
+    auto result = ::GlobalNamespace::OVRPlugin::RequestBoundaryVisibility(
+        suppress ? ::GlobalNamespace::OVRPlugin_BoundaryVisibility::Suppressed
+                 : ::GlobalNamespace::OVRPlugin_BoundaryVisibility::NotSuppressed);
+    const int code = static_cast<int>(result);
+    boundarySuppressionConfirmed = code == 0;
+    if (stateChanged || boundarySuppressionConfirmed || boundaryFailureLogBudget-- > 0) {
+      __android_log_print(boundarySuppressionConfirmed ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+                          "Transparency",
+                          "BOUNDARY_REQUEST source=%s suppressed=%d result=%d manager=%d systemSuppressed=%d",
+                          context, suppress, code, static_cast<bool>(manager),
+                          manager ? static_cast<int>(manager->get_isBoundaryVisibilitySuppressed()) : -1);
+    }
+  } catch (...) {
+    if (boundaryFailureLogBudget-- > 0) {
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "BOUNDARY_REQUEST exception source=%s suppressed=%d",
+                          context, suppress);
+    }
+  }
+}
+
 void SubmitOverlayLayerDirectly(char const* context) {
   if (!EffectShouldRun() || !passthroughLayer) {
     return;
@@ -486,6 +535,15 @@ void SubmitOverlayLayerDirectly(char const* context) {
     bool noDepthBufferTesting = overlay->__cordl_internal_get_noDepthBufferTesting();
     int32_t frameIndex = directOverlaySubmitFrameIndex++;
     bool submitted = overlay->SubmitLayer(false, false, noDepthBufferTesting, pose, scale, frameIndex);
+
+    // Contextual boundaryless is allowed only for a live passthrough layer;
+    // Meta's runtime may reject the request if the underlay isn't ready yet.
+    if (submitted && passthroughLayer && passthroughLayer->get_enabled() &&
+        passthroughLayer->get_gameObject() &&
+        passthroughLayer->get_gameObject()->get_activeInHierarchy() &&
+        !passthroughLayer->__cordl_internal_get_hidden()) {
+      RequestBoundarySuppression(true, context);
+    }
 
     if (directOverlaySubmitLogsRemaining > 0) {
       directOverlaySubmitLogsRemaining--;
@@ -1346,6 +1404,9 @@ void SetOvrManagerPassthroughEnabled(bool enabled) {
 }
 
 void SetPassthroughVisible(bool visible) {
+  // Restore normal boundary before tearing down passthrough; even a protected
+  // map or an early scene exit must never leave suppression requested.
+  if (!visible) RequestBoundarySuppression(false, "SetPassthroughVisibleOff");
   SetOvrManagerPassthroughEnabled(visible);
 
   if (!passthroughLayer) {
@@ -2012,6 +2073,16 @@ void SeeThroughRuntime::CustomizationFlowCoordinator::BackButtonWasPressed(
 
 void SeeThroughRuntime::MenuTicker::Update() {
   FreezeGuard::Pulse();
+  // Ensure a missing/disabled overlay or policy change releases the boundary
+  // even when a gameplay manager stops calling its normal Update callback.
+  if (boundarySuppressionDesired &&
+      (!EffectShouldRun() || !passthroughLayer ||
+       !passthroughLayer->get_enabled() ||
+       !passthroughLayer->get_gameObject() ||
+       !passthroughLayer->get_gameObject()->get_activeInHierarchy() ||
+       passthroughLayer->__cordl_internal_get_hidden())) {
+    RequestBoundarySuppression(false, "TickerFailsafe");
+  }
   if (inLevel) {
     // Inspect scene presence independently of enabled options. An alternative
     // gameplay manager may not invoke StandardLevelGameplayManager::OnDestroy.
@@ -2451,7 +2522,7 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   RegisterGameplaySetupToggle();
   BSML::Register::RegisterMainMenu<
       SeeThroughRuntime::CustomizationFlowCoordinator*>(
-      "SeeThrough", "Customize passthrough appearance and map settings");
+      "SeeThrough", "Customize passthrough appearance");
 
   PaperLogger.info("Installed all hooks!");
   AndroidInfo("late_load completed");
