@@ -155,21 +155,15 @@ bool passthroughFailedLogged = false;
 bool ovrManagerPassthroughRequested = false;
 bool ovrManagerStateCaptured = false;
 bool originalOvrManagerPassthroughEnabled = false;
-bool ovrManagerTargetLogged = false;
-bool lastOvrManagerTarget = false;
 bool passthroughLayerLifecycleForced = false;
-bool ovrManagerLookupLogged = false;
 // Meta Contextual Boundary API request state. Never suppress until an
 // actual SeeThrough passthrough layer has submitted successfully.
 bool boundarySuppressionDesired = false;
 bool boundarySuppressionConfirmed = true;
 std::chrono::steady_clock::time_point boundaryLastRequest{};
 int boundaryFailureLogBudget = 8;
-bool cameraRigLookupLogged = false;
 int directOverlayCreateAttemptsRemaining = 24;
 int directOverlaySubmitFrameIndex = 0;
-int directOverlaySubmitLogsRemaining = 60;
-bool passthroughStyleLogged = false;
 SeeThroughColor::Settings colorSettings{};
 // Independent Meta passthrough edge highlighting. Keep LUT brightness and
 // contrast editable during tuning; no forced/temporary value overrides.
@@ -199,8 +193,6 @@ bool failureResultsHoldActive = false;
 bool failureResultsFadeActive = false;
 std::chrono::steady_clock::time_point failureResultsFadeStartedAt{};
 constexpr float kFailureResultsFadeSeconds = 0.40f;
-int outlineDynamicStyleLogBudget = 8;
-int outlineHealthEventLogBudget = 18;
 
 void ResetHealthOutlineAnimation() {
   outlineDamageFlashActive = false;
@@ -478,15 +470,7 @@ bool ApplyPassthroughVisualStyle() {
     }
   }
 
-  if (styleChanged) {
-    passthroughLayer->SetStyleDirty();
-    // Pulse/flash update every frame; avoid spamming logcat at 90/120 Hz.
-    if (toggleChanged || !dynamicOutlineActive || outlineDynamicStyleLogBudget-- > 0)
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-          "OUTLINE_STYLE enabled=%d base=%d health=%d boost=%.3f rgb=%.3f,%.3f,%.3f",
-          effectiveEnabled, outlineEffectEnabled, dynamicOutlineActive, dynamicRed,
-          desiredRed, desiredGreen, desiredBlue);
-  }
+  if (styleChanged) passthroughLayer->SetStyleDirty();
   return styleChanged;
 }
 
@@ -514,23 +498,11 @@ void LogPassthroughRuntimeState(char const* context) {
     ::GlobalNamespace::OVRManager::set_instance(manager);
   }
 
-  if (!ovrManagerLookupLogged || manager) {
-    ovrManagerLookupLogged = true;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "OVRManager lookup fallback manager=%d", static_cast<bool>(manager));
-    PaperLogger.info("OVRManager lookup fallback manager={}", static_cast<bool>(manager));
-  }
-
   return manager;
 }
 
 ::UnityW<::GlobalNamespace::OVRCameraRig> FindOvrCameraRig() {
   auto rig = ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::OVRCameraRig*>(true);
-  if (!cameraRigLookupLogged || rig) {
-    cameraRigLookupLogged = true;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "OVRCameraRig lookup rig=%d", static_cast<bool>(rig));
-    PaperLogger.info("OVRCameraRig lookup rig={}", static_cast<bool>(rig));
-  }
-
   return rig;
 }
 
@@ -546,7 +518,6 @@ void AttachCameraRigIfAvailable() {
 
   passthroughLayer->__cordl_internal_set_cameraRig(rig);
   passthroughLayer->__cordl_internal_set_cameraRigInitialized(true);
-  AndroidInfo("Attached OVRCameraRig to passthrough layer.");
   PaperLogger.info("Attached OVRCameraRig to passthrough layer.");
 }
 
@@ -559,51 +530,39 @@ void AttachCameraRigIfAvailable() {
 }
 
 void TryCreateOverlayLayerDirectly(char const* context) {
-  if (directOverlayCreateAttemptsRemaining <= 0) {
-    return;
-  }
-
+  if (directOverlayCreateAttemptsRemaining <= 0) return;
   if (!passthroughLayer) {
-    directOverlayCreateAttemptsRemaining--;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer skipped from %s: passthroughLayer=null attemptsLeft=%d", context,
-                        directOverlayCreateAttemptsRemaining);
+    --directOverlayCreateAttemptsRemaining;
     return;
   }
-
   auto overlay = GetPassthroughOverlay();
   if (!overlay) {
-    directOverlayCreateAttemptsRemaining--;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer skipped from %s: overlay=null attemptsLeft=%d", context, directOverlayCreateAttemptsRemaining);
+    --directOverlayCreateAttemptsRemaining;
     return;
   }
-
-  int32_t beforeLayerId = overlay->get_layerId();
-  if (beforeLayerId != 0) {
+  if (overlay->get_layerId() != 0) {
     directOverlayCreateAttemptsRemaining = 0;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer skipped from %s: existingLayerId=%d", context, beforeLayerId);
     return;
   }
 
-  directOverlayCreateAttemptsRemaining--;
-  auto shape = ::GlobalNamespace::OVRPlugin_OverlayShape::ReconstructionPassthrough;
-  auto size = ::GlobalNamespace::OVRPlugin_Sizei(0, 0);
-  int32_t flags = static_cast<int32_t>(::GlobalNamespace::OVRPlugin_LayerFlags::NoAllocation);
-
+  --directOverlayCreateAttemptsRemaining;
+  const auto shape = ::GlobalNamespace::OVRPlugin_OverlayShape::ReconstructionPassthrough;
+  const auto size = ::GlobalNamespace::OVRPlugin_Sizei(0, 0);
+  const int flags = static_cast<int>(::GlobalNamespace::OVRPlugin_LayerFlags::NoAllocation);
   try {
     overlay->InitOVROverlay();
-    bool created = overlay->CreateLayer(1, 1, ::GlobalNamespace::OVRPlugin_EyeTextureFormat::Default, flags, size, shape);
-    int32_t afterLayerId = overlay->get_layerId();
-
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer from %s result=%d beforeId=%d afterId=%d flags=%d shape=%d attemptsLeft=%d", context,
-                        created, beforeLayerId, afterLayerId, flags, static_cast<int32_t>(shape), directOverlayCreateAttemptsRemaining);
-    PaperLogger.info("direct OVROverlay CreateLayer from {} result={}, beforeId={}, afterId={}, flags={}, shape={}, attemptsLeft={}", context, created, beforeLayerId, afterLayerId,
-                     flags, static_cast<int32_t>(shape), directOverlayCreateAttemptsRemaining);
-
+    const bool created = overlay->CreateLayer(
+        1, 1, ::GlobalNamespace::OVRPlugin_EyeTextureFormat::Default,
+        flags, size, shape);
+    if (!created && directOverlayCreateAttemptsRemaining == 0)
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "Passthrough overlay creation exhausted retries (%s)", context);
     overlay->set_enabled(true);
     overlay->__cordl_internal_set_hidden(false);
   } catch (...) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay CreateLayer from %s threw; attemptsLeft=%d", context, directOverlayCreateAttemptsRemaining);
-    PaperLogger.warn("direct OVROverlay CreateLayer from {} threw; attemptsLeft={}", context, directOverlayCreateAttemptsRemaining);
+    if (directOverlayCreateAttemptsRemaining == 0)
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "Passthrough overlay creation threw (%s)", context);
   }
 }
 
@@ -654,54 +613,29 @@ void RequestBoundarySuppression(bool suppress, char const* context) {
 }
 
 void SubmitOverlayLayerDirectly(char const* context) {
-  if (!EffectShouldRun() || !passthroughLayer) {
-    return;
-  }
-
+  if (!EffectShouldRun() || !passthroughLayer) return;
   auto overlay = GetPassthroughOverlay();
-  if (!overlay) {
-    return;
-  }
-
-  int32_t layerId = overlay->get_layerId();
-  if (layerId == 0) {
-    return;
-  }
-
+  if (!overlay || overlay->get_layerId() == 0) return;
   try {
     overlay->set_enabled(true);
     overlay->__cordl_internal_set_hidden(false);
-
-    auto pose = ::GlobalNamespace::OVRPose::get_identity();
-    auto scale = ::UnityEngine::Vector3(1.0f, 1.0f, 1.0f);
-    bool noDepthBufferTesting = overlay->__cordl_internal_get_noDepthBufferTesting();
-    int32_t frameIndex = directOverlaySubmitFrameIndex++;
-    bool submitted = overlay->SubmitLayer(false, false, noDepthBufferTesting, pose, scale, frameIndex);
-
-    // Contextual boundaryless is allowed only for a live passthrough layer;
-    // Meta's runtime may reject the request if the underlay isn't ready yet.
-    if (submitted && passthroughLayer && passthroughLayer->get_enabled() &&
+    const auto pose = ::GlobalNamespace::OVRPose::get_identity();
+    const auto scale = ::UnityEngine::Vector3(1.0f, 1.0f, 1.0f);
+    const bool noDepthBufferTesting = overlay->__cordl_internal_get_noDepthBufferTesting();
+    const int frameIndex = directOverlaySubmitFrameIndex++;
+    const bool submitted = overlay->SubmitLayer(
+        false, false, noDepthBufferTesting, pose, scale, frameIndex);
+    // Never suppress the Quest boundary unless the underlay really submitted.
+    if (submitted && passthroughLayer->get_enabled() &&
         passthroughLayer->get_gameObject() &&
         passthroughLayer->get_gameObject()->get_activeInHierarchy() &&
-        !passthroughLayer->__cordl_internal_get_hidden()) {
+        !passthroughLayer->__cordl_internal_get_hidden())
       RequestBoundarySuppression(true, context);
-    }
-
-    if (directOverlaySubmitLogsRemaining > 0) {
-      directOverlaySubmitLogsRemaining--;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "direct OVROverlay SubmitLayer from %s result=%d layerId=%d noDepth=%d frame=%d logsLeft=%d", context, submitted, layerId,
-                          noDepthBufferTesting, frameIndex, directOverlaySubmitLogsRemaining);
-      PaperLogger.info("direct OVROverlay SubmitLayer from {} result={}, layerId={}, noDepth={}, frame={}, logsLeft={}", context, submitted, layerId, noDepthBufferTesting,
-                       frameIndex, directOverlaySubmitLogsRemaining);
-    }
   } catch (...) {
-    if (directOverlaySubmitLogsRemaining > 0) {
-      directOverlaySubmitLogsRemaining--;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency", "direct OVROverlay SubmitLayer from %s threw; layerId=%d logsLeft=%d", context, layerId,
-                          directOverlaySubmitLogsRemaining);
-      PaperLogger.warn("direct OVROverlay SubmitLayer from {} threw; layerId={}, logsLeft={}", context, layerId, directOverlaySubmitLogsRemaining);
-    }
+    static int warningBudget = 3;
+    if (warningBudget-- > 0)
+      __android_log_print(ANDROID_LOG_WARN, "Transparency",
+                          "Passthrough overlay submission threw (%s)", context);
   }
 }
 
@@ -1470,7 +1404,6 @@ void SetOvrManagerPassthroughEnabled(bool enabled) {
 
   bool targetState = enabled;
   auto manager = FindOvrManager();
-  bool hasManager = manager;
   if (manager) {
     if (enabled && !ovrManagerStateCaptured) {
       originalOvrManagerPassthroughEnabled = manager->__cordl_internal_get_isInsightPassthroughEnabled();
@@ -1485,14 +1418,6 @@ void SetOvrManagerPassthroughEnabled(bool enabled) {
   // Keep the OVRManager passthrough request and transparent camera clearing.
   ::GlobalNamespace::OVRManager::UpdateInsightPassthrough(targetState);
   ovrManagerPassthroughRequested = enabled;
-  if (!ovrManagerTargetLogged || lastOvrManagerTarget != targetState) {
-    ovrManagerTargetLogged = true;
-    lastOvrManagerTarget = targetState;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "OVRManager passthrough target=%d manager=%d original=%d",
-                        targetState, hasManager, originalOvrManagerPassthroughEnabled);
-    PaperLogger.info("OVRManager passthrough target={}, manager={}, original={}",
-                     targetState, hasManager, originalOvrManagerPassthroughEnabled);
-  }
   if (!enabled) {
     ovrManagerStateCaptured = false;
   }
@@ -1803,7 +1728,6 @@ void EnterLevel(char const* source) {
   ResetRingScanWindow();
   directOverlayCreateAttemptsRemaining = 24;
   directOverlaySubmitFrameIndex = 0;
-  directOverlaySubmitLogsRemaining = 60;
   ApplyEffectIfNeeded();
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnterLevel complete source=%s session=%d", source, gameplaySessionId);
