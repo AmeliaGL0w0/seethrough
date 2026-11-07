@@ -1422,11 +1422,31 @@ void SetPassthroughVisible(bool visible) {
   // If no native session has been requested yet, initialize it before showing.
   if (visible && !ovrManagerPassthroughRequested)
     SetOvrManagerPassthroughEnabled(true);
+
+  // Keep Meta's native passthrough session and the auxiliary overlay alive.
+  // A hidden flag alone did not remove the underlay on Quest 1.45.3, so also
+  // set OverlayType::None (documented compositor opt-out). SyncToOverlay
+  // copies this to the persistent OVROverlay without destroying its layer ID.
+  const auto compositionType = visible
+      ? ::GlobalNamespace::OVROverlay_OverlayType::Underlay
+      : ::GlobalNamespace::OVROverlay_OverlayType::None;
+  passthroughLayer->__cordl_internal_set_overlayType(compositionType);
   passthroughLayer->__cordl_internal_set_hidden(!visible);
   auto overlayForVisibility = passthroughLayer->__cordl_internal_get_passthroughOverlay();
-  if (overlayForVisibility)
+  if (overlayForVisibility) {
     overlayForVisibility->__cordl_internal_set_hidden(!visible);
+    overlayForVisibility->__cordl_internal_set_currentOverlayType(compositionType);
+  }
   passthroughLayer->SyncToOverlay();
+  static int lastLoggedVisibility = -1;
+  if (lastLoggedVisibility != static_cast<int>(visible)) {
+    lastLoggedVisibility = visible ? 1 : 0;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+        "PASSTHROUGH_VISIBILITY requested=%d type=%s hidden=%d overlayId=%d sceneEnabled=%d",
+        visible, visible ? "Underlay" : "None", !visible,
+        overlayForVisibility ? overlayForVisibility->get_layerId() : 0,
+        EffectShouldRun());
+  }
 
   // Only activate on first use; disabling the GameObject recreates the
   // auxiliary OVROverlay and risks a stale camera-rendering subscription.
