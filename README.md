@@ -1,34 +1,52 @@
-# SeeThrough — Quest 1.45.3
+# SeeThrough 1.0.0 — Beat Saber Quest 1.45.3
 
-A Passthrough mod for the Quest Standalone version. Let's you toggle passthrough in the main menu and gameplay
+SeeThrough brings real-world passthrough into native Quest Beat Saber
+(**1.45.3_30054**), based on the original Transparency mod by LazyCoder744.
 
-## Gameplay environment cleanup
+## Features
 
-SeeThrough hides gameplay scenery using the existing EnvInfo/HUD-root logic,
-while preserving gameplay systems, notes, sabers, and HUD. Some environments,
-including **The First** (`DefaultEnvironment`), spawn animated rings outside
-the usual `Environment` hierarchy. SeeThrough now detects the actual
-`TrackLaneRing` components, hides their objects and periodically rescans
-for rings created or reactivated after initialization.
+- Separate **Gameplay Passthrough** and **Main Menu Passthrough** toggles under
+  Solo → Mods → SeeThrough.
+- Main Menu → Mods → **SeeThrough Customization**: independent RGB/HSL/HSV feed
+  controls, brightness, contrast, and configurable RGB edge outlines.
+- Optional **Outline flash on health loss**, mutually exclusive with static RGB
+  outlines. A miss/energy loss flashes red, low energy pulses red, and zero
+  energy ramps red to maximum. Failed-results outlines hold red and fade away
+  on leaving the results view.
+- Safe map policy: maps requiring incompatible visual mods are protected by
+  default; an explicitly named override is available, with score protection
+  for required-mod maps and an exact-hash BeatSaver playlist whitelist.
+- Environment/HUD cleanup preserves gameplay systems, player controllers,
+  and protected modded-map visuals. Includes menu decorations and MenuFeet
+  preservation; the gameplay MenuFeet copy omits build/version metadata.
+- Contextual Quest boundary suppression **only when the passthrough underlay
+  is active**, with restoration when the effect stops.
+- Optional integration notification for GraphicsTweaks when SeeThrough's
+  scene-specific passthrough state changes.
 
-Disabled gameplay objects are restored when leaving gameplay or switching
-the relevant option off. `TRACK_RING_SCAN` logs report ring counts and
-`TRACK_RING path=` entries sample runtime object names. The Quest test
-confirmed 45 `TrackLaneRing` objects detected and deactivated on The First.
+## Quest manifest requirements
 
-Campaign-specific transitions are still experimental and lower priority.
+For contextual boundary switching, the repatched Beat Saber APK must include
+both:
 
-## Known limitation
+```xml
+<uses-feature android:name="com.oculus.feature.CONTEXTUAL_BOUNDARYLESS_APP" />
+<uses-permission android:name="com.oculus.permission.BOUNDARY_VISIBILITY" />
+```
 
-Passthrough can make existing UI appear keyed-out. That compositing / alpha
-issue is outside this mod's current scope, pending a GraphicsTweaks fix.
+Do **not** replace the contextual feature with the permanent
+`com.oculus.feature.BOUNDARYLESS_APP` feature, which is incompatible with
+contextual visibility switching. These entries are part of the APK manifest,
+not SeeThrough's QMOD manifest. Without the permission, Meta's OpenXR runtime
+may omit `XR_META_boundary_visibility`.
 
 ## Building
 
-Run `.github/workflows/build.yml`. The workflow packages
-`SeeThrough.qmod` and publishes the QMOD plus release/debug native libraries.
-The Android NDK and QPM dependencies are required for local builds.
+Build with `.github/workflows/build.yml`, which packages `SeeThrough.qmod`
+and publishes stripped/debug native libraries. Local builds require the
+QPM CLI, Android NDK from `qpm.json`, and restored Quest dependencies.
 
 ## Credits
 
-Original Transparency mod by LazyCoder744. Original LICENSE preserved.
+Based on [Transparency](https://github.com/Lazycoder744/Transparency) by
+LazyCoder744. Original license retained.
