@@ -1533,8 +1533,8 @@ void CacheGameplayMenuFeet() {
   }
   menuFeetSourceTransform = source->get_transform();
   if (gameplayMenuFeetCopy) return; // already have an isolated persistent clone
-  // Clone the whole subtree first; then strip version-related descendants ONLY
-  // from the in-game copy. The original and its labels stay untouched.
+  // Clone only MenuFeet. Remove build/version UI and adjust the Feet markers
+  // in the gameplay copy without touching the original menu hierarchy.
   auto copy = ::UnityEngine::Object::Instantiate<::UnityEngine::GameObject*>(
       static_cast<::UnityEngine::GameObject*>(source));
   if (!copy) {
@@ -1556,8 +1556,13 @@ void CacheGameplayMenuFeet() {
       auto node = stack.back();
       stack.pop_back();
       if (node != static_cast<::UnityEngine::Transform*>(copyTransform)) {
-        const auto lower = ToLower(ObjectName(node));
-        if (lower.find("version") != std::string::npos ||
+        const std::string name = ObjectName(node);
+        const std::string lower = ToLower(name);
+        // These four fields are real Quest 1.45.3 children of MenuFeet.
+        // Also catch any other explicitly version/build-number-named labels.
+        if (name == "PlatformId" || name == "BuildId" ||
+            name == "BuildLabel" ||
+            lower.find("version") != std::string::npos ||
             lower.find("buildnumber") != std::string::npos) {
           auto excludedObject = node->get_gameObject();
           if (excludedObject) {
@@ -1565,7 +1570,14 @@ void CacheGameplayMenuFeet() {
             ::UnityEngine::Object::Destroy(excludedObject);
             ++excluded;
           }
-          continue; // Destroying a version parent also removes its children.
+          continue; // Removing a metadata parent also removes its children.
+        }
+        // The game prefab uses Y=0.005 for its "Feet" marker children.
+        // Place these on Y=0 without altering X/Z or their other descendants.
+        if (name == "Feet" || name.starts_with("Feet (")) {
+          auto position = node->get_localPosition();
+          position.y = 0.0f;
+          node->set_localPosition(position);
         }
       }
       for (int i = 0, n = node->get_childCount(); i < n; ++i) {
@@ -1574,7 +1586,7 @@ void CacheGameplayMenuFeet() {
       }
     }
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MENU_FEET gameplay clone created versionSubtreesRemoved=%d",
+                        "MENU_FEET gameplay clone created metadataSubtreesRemoved=%d",
                         excluded);
   }
   ::UnityEngine::Object::DontDestroyOnLoad(copy);
