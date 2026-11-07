@@ -1405,34 +1405,21 @@ void SetOvrManagerPassthroughEnabled(bool enabled) {
 }
 
 void SetPassthroughVisible(bool visible) {
-  // Restore normal boundary first, before hiding an active passthrough view.
+  // Restore normal boundary before tearing down passthrough; even a protected
+  // map or an early scene exit must never leave suppression requested.
   if (!visible) RequestBoundarySuppression(false, "SetPassthroughVisibleOff");
+  SetOvrManagerPassthroughEnabled(visible);
 
   if (!passthroughLayer) {
-    SetOvrManagerPassthroughEnabled(visible);
     PublishPassthroughForScene(false);
     return;
   }
 
-  // The managed OVRPassthroughLayer/OVROverlay and native passthrough layer
-  // must share a lifetime. Calling UpdateInsightPassthrough(false) while this
-  // overlay stays alive destroys its native layer, leaving a nonzero but
-  // invalid ID (confirmed by OVRPlugin in the #209 headset log). Only hide
-  // the overlay during scene transitions; do not shut down the Meta session.
-  // If no native session has been requested yet, initialize it before showing.
-  if (visible && !ovrManagerPassthroughRequested)
-    SetOvrManagerPassthroughEnabled(true);
   passthroughLayer->__cordl_internal_set_hidden(!visible);
-  auto overlayForVisibility = passthroughLayer->__cordl_internal_get_passthroughOverlay();
-  if (overlayForVisibility)
-    overlayForVisibility->__cordl_internal_set_hidden(!visible);
-  passthroughLayer->SyncToOverlay();
-
-  // Only activate on first use; disabling the GameObject recreates the
-  // auxiliary OVROverlay and risks a stale camera-rendering subscription.
   auto gameObject = passthroughLayer->get_gameObject();
-  if (gameObject && !gameObject->get_activeSelf())
-    gameObject->SetActive(true);
+  if (gameObject) {
+    gameObject->SetActive(visible);
+  }
 
   if (visible) {
     passthroughLayer->set_enabled(true);
