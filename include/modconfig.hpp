@@ -13,6 +13,7 @@ DECLARE_CONFIG(ModConfig) {
     CONFIG_VALUE(OutlineRed, float, "outline_red", 0.04f);
     CONFIG_VALUE(OutlineGreen, float, "outline_green", 0.62f);
     CONFIG_VALUE(OutlineBlue, float, "outline_blue", 0.76f);
+    CONFIG_VALUE(OutlineHealthFlash, bool, "outline_health_flash", false); // health-loss flash and low-energy pulse
     CONFIG_VALUE(Saturation, float, "saturation", -0.50f); // legacy key, ignored by LUT
     CONFIG_VALUE(ColorMode, int, "color_mode", 0);
     CONFIG_VALUE(RgbRed, float, "rgb_red", 1.0f);
