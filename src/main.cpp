@@ -188,10 +188,14 @@ bool outlineHealthFlashEnabled = false;
 bool outlineDamageFlashActive = false;
 bool outlineCriticalPulseActive = false;
 bool outlineRecoveryFadeActive = false;
+bool outlineDeathRampActive = false;
+bool outlineDeathHoldActive = false;
 float outlineRecoveryFadeFrom = 0.0f;
+float outlineDeathRampFrom = 0.0f;
 std::chrono::steady_clock::time_point outlineDamageFlashStartedAt{};
 std::chrono::steady_clock::time_point outlineCriticalPulseStartedAt{};
 std::chrono::steady_clock::time_point outlineRecoveryFadeStartedAt{};
+std::chrono::steady_clock::time_point outlineDeathRampStartedAt{};
 int outlineDynamicStyleLogBudget = 8;
 int outlineHealthEventLogBudget = 18;
 
@@ -200,6 +204,9 @@ void ResetHealthOutlineAnimation() {
   outlineCriticalPulseActive = false;
   outlineRecoveryFadeActive = false;
   outlineRecoveryFadeFrom = 0.0f;
+  outlineDeathRampActive = false;
+  outlineDeathHoldActive = false;
+  outlineDeathRampFrom = 0.0f;
 }
 
 void EnforceExclusiveOutlineConfig(char const* context) {
@@ -353,19 +360,36 @@ void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "T
 
 constexpr float kOutlineMissFlashDuration = 0.80f;
 constexpr float kOutlineRecoveryFadeDuration = 0.80f;
+constexpr float kOutlineDeathRampDuration = 0.40f;
 
 // Seamless linear triangle pulse: no return to black while energy is critical.
-// t=0.00: 0.45, t=0.50: 0.80, t=1.00: 0.45, repeating.
+// t=0.00: 0.45, t=0.50: 0.65, t=1.00: 0.45, repeating.
 float CriticalPulseRed(double elapsed) {
   const float t = static_cast<float>(
       std::fmod(std::max(0.0, elapsed), 1.0));
-  if (t < 0.50f) return 0.45f + 0.35f * (t / 0.50f);
-  return 0.80f - 0.35f * ((t - 0.50f) / 0.50f);
+  if (t < 0.50f) return 0.45f + 0.20f * (t / 0.50f);
+  return 0.65f - 0.20f * ((t - 0.50f) / 0.50f);
 }
 
 // Calculate the currently visible health red before switching animation
 // modes so recovery can fade from the exact current pulse/flash intensity.
 float EvaluateHealthOutlineRed(std::chrono::steady_clock::time_point now) {
+  // Death is terminal for this gameplay session. It overrides damage flashes,
+  // critical pulse and recovery so the red ramp cannot be interrupted.
+  if (outlineDeathHoldActive) return 1.0f;
+  if (outlineDeathRampActive) {
+    const double elapsed = std::chrono::duration<double>(
+        now - outlineDeathRampStartedAt).count();
+    if (elapsed >= kOutlineDeathRampDuration) {
+      outlineDeathRampActive = false;
+      outlineDeathHoldActive = true;
+      return 1.0f;
+    }
+    const float t = std::clamp(
+        static_cast<float>(elapsed / kOutlineDeathRampDuration), 0.0f, 1.0f);
+    return std::clamp(outlineDeathRampFrom +
+        (1.0f - outlineDeathRampFrom) * t, 0.0f, 1.0f);
+  }
   float red = 0.0f;
   if (outlineDamageFlashActive) {
     const double seconds = std::chrono::duration<double>(
@@ -404,7 +428,9 @@ bool ApplyPassthroughVisualStyle() {
   const float dynamicRed =
       (outlineHealthFlashEnabled && inLevel) ? EvaluateHealthOutlineRed(now) : 0.0f;
   const bool dynamicOutlineActive = dynamicRed > 0.0001f ||
-      (outlineHealthFlashEnabled && inLevel && outlineCriticalPulseActive);
+      (outlineHealthFlashEnabled && inLevel &&
+       (outlineCriticalPulseActive || outlineDeathRampActive ||
+        outlineDeathHoldActive));
 
   // Exclusive modes: use either the user's static RGB or the health red.
   const bool effectiveEnabled = outlineEffectEnabled || dynamicOutlineActive;
@@ -2165,8 +2191,9 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
             if (!outlineHealthToggleGroup)
               outlineHealthToggleGroup = toggleObject->AddComponent<::UnityEngine::CanvasGroup*>();
             BSML::Lite::AddHoverHint(healthFlashToggle->get_transform(),
-                "Flash red on energy loss, pulse between 0.45 and 0.8 red at 35% energy or below, "
-                "and smoothly fade out when health recovers. Mutually exclusive with custom RGB outlines.");
+                "Flash red on energy loss, pulse between 0.45 and 0.65 at 35% energy or below, "
+                "fade out on recovery, and ramp to full red upon reaching zero energy. "
+                "Mutually exclusive with custom RGB outlines.");
           }
           RefreshOutlineModeControls();
           addSpacer(6.0f);
@@ -2314,7 +2341,7 @@ void SeeThroughRuntime::MenuTicker::Update() {
   // Animate only while active: no hierarchy scans, and no overlay sync when
   // the red style hasn't changed. Works even for alternative game managers.
   if ((outlineDamageFlashActive || outlineCriticalPulseActive ||
-       outlineRecoveryFadeActive) &&
+       outlineRecoveryFadeActive || outlineDeathRampActive) &&
       outlineHealthFlashEnabled && inLevel && EffectShouldRun() && passthroughLayer) {
     if (ApplyPassthroughVisualStyle())
       passthroughLayer->SyncToOverlay();
@@ -2662,6 +2689,26 @@ MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
   if (!std::isfinite(before) || !std::isfinite(after)) return;
 
   const auto now = std::chrono::steady_clock::now();
+  // Only the zero-energy crossing starts the death animation; subsequent
+  // energy callbacks cannot restart it or bring back the critical pulse.
+  if (!outlineDeathRampActive && !outlineDeathHoldActive &&
+      before > 0.0001f && after <= 0.0001f) {
+    outlineDeathRampFrom = EvaluateHealthOutlineRed(now);
+    outlineDeathRampStartedAt = now;
+    outlineDeathRampActive = true;
+    outlineDamageFlashActive = false;
+    outlineCriticalPulseActive = false;
+    outlineRecoveryFadeActive = false;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+        "OUTLINE_HEALTH death energy=%.3f rampFrom=%.3f duration=%.2f",
+        after, outlineDeathRampFrom, kOutlineDeathRampDuration);
+  }
+  if (outlineDeathRampActive || outlineDeathHoldActive) {
+    if (passthroughLayer && ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+    return;
+  }
+
   const bool critical = after <= 0.35f;
   if (critical && !outlineCriticalPulseActive) {
     outlineCriticalPulseActive = true;
