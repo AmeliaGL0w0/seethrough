@@ -1405,21 +1405,33 @@ void SetOvrManagerPassthroughEnabled(bool enabled) {
 }
 
 void SetPassthroughVisible(bool visible) {
-  // Restore normal boundary before tearing down passthrough; even a protected
-  // map or an early scene exit must never leave suppression requested.
+  // Restore normal boundary first, before hiding an active passthrough view.
   if (!visible) RequestBoundarySuppression(false, "SetPassthroughVisibleOff");
-  SetOvrManagerPassthroughEnabled(visible);
 
   if (!passthroughLayer) {
+    SetOvrManagerPassthroughEnabled(visible);
     PublishPassthroughForScene(false);
     return;
   }
 
+  // Keep the ONE persistent OVRPassthroughLayer and its auxiliary OVROverlay
+  // enabled across menu/gameplay transitions. Deactivating its GameObject
+  // invokes OVRPassthroughLayer.OnDisable(), destroys the auxiliary overlay,
+  // and OnEnable() then creates another; the old beginCameraRendering callback
+  // can outlive the destroyed Unity component. Hide the layer instead.
+  // Update hidden on both objects before disabling Meta passthrough itself.
   passthroughLayer->__cordl_internal_set_hidden(!visible);
+  auto overlayForVisibility = passthroughLayer->__cordl_internal_get_passthroughOverlay();
+  if (overlayForVisibility)
+    overlayForVisibility->__cordl_internal_set_hidden(!visible);
+  passthroughLayer->SyncToOverlay();
+
+  // Only activation on first use; never call SetActive(false) during normal
+  // transitions. This avoids destroying/recreating overlay callback owners.
   auto gameObject = passthroughLayer->get_gameObject();
-  if (gameObject) {
-    gameObject->SetActive(visible);
-  }
+  if (gameObject && !gameObject->get_activeSelf())
+    gameObject->SetActive(true);
+  SetOvrManagerPassthroughEnabled(visible);
 
   if (visible) {
     passthroughLayer->set_enabled(true);
