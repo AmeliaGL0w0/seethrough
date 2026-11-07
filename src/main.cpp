@@ -118,18 +118,15 @@ bool gameplayPassthroughEnabled = true;
 bool menuPassthroughEnabled = false; // Safe opt-in: menu scene layout is not included in EnvInfo.
 bool inLevel = false;
 bool inMainMenu = false;
-// Alpha.4: song-finished is NOT scene teardown. Keep the passthrough
-// underlay and cleaned environment intact until OnDestroy/menu recovery.
+// Song finish does not tear down gameplay. Wait for OnDestroy/menu recovery.
 bool songFinishPending = false;
 // Based exclusively on the *launched* BeatmapKey, never on the selected song
 // or the environment name. Only 90/360 degree modes have their BeatLine
 // visuals suppressed; the BeatLineManager (including HUD rotation) stays live.
-// GridEnvironment alpha.3 lifecycle. The scene ID comes from actual
-// EnvironmentSceneSetupData, not a guessed level ID or an object name.
+// GridEnvironment is identified from its live EnvironmentSceneSetupData.
 bool gridEnvironmentActive = false;
 std::string gridEnvironmentName;
 int gridCubeScanBudget = 0;
-int gridCubeEnableSuppressed = 0;
 struct GridCubeRendererState {
   ::UnityW<::UnityEngine::Renderer> renderer;
   bool originallyEnabled;
@@ -138,9 +135,6 @@ std::vector<GridCubeRendererState> gridCubeRenderers;
 bool restoringGridCubeRenderers = false;
 
 bool rotationalBeatmapActive = false;
-int rotationalCharacteristic = -1;
-int beatLineSuppressedUpdates = 0;
-int beatLineSuppressionLogBudget = 4;
 bool bsmlRegistered = false;
 int sceneRefreshPasses = 0;
 bool passthroughUnsupportedLogged = false;
@@ -277,7 +271,6 @@ int menuFeetSearchBudget = 3;
 int menuTickerFrames = 0;
 int menuOverlayRetryFrames = 0;
 int menuOverlayRetryCycles = 0;
-bool menuSceneLoadedLastReported = false;
 struct HudTransformState {
   ::UnityW<::UnityEngine::Transform> transform;
   ::UnityEngine::Vector3 originalPosition;
@@ -847,22 +840,14 @@ bool IsTrackedGridCubeRenderer(::UnityEngine::Renderer* renderer) {
   return false;
 }
 
-void ClearGridCubeRendererReferences(char const* reason) {
-  // Called only after the old scene has unloaded / during replacement.
-  // Never access a Unity object that might have been destroyed by unloading.
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "GRID_CUBE reset refs reason=%s tracked=%zu blockedEnable=%d",
-                      reason, gridCubeRenderers.size(), gridCubeEnableSuppressed);
+void ClearGridCubeRendererReferences() {
+  // Discard stale references when the previous scene may have been destroyed.
   gridCubeRenderers.clear();
   gridCubeScanBudget = 3;
-  gridCubeEnableSuppressed = 0;
 }
 
 void RestoreGridCubeVisuals(bool sceneAlreadyUnloaded) {
   if (gridCubeRenderers.empty()) return;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "GRID_CUBE restore tracked=%zu sceneUnloaded=%d blockedEnable=%d",
-                      gridCubeRenderers.size(), sceneAlreadyUnloaded, gridCubeEnableSuppressed);
   if (!sceneAlreadyUnloaded) {
     restoringGridCubeRenderers = true;
     for (auto& entry : gridCubeRenderers)
@@ -1621,9 +1606,7 @@ void EnterLevel(char const* source) {
   failureResultsHoldActive = false;
   failureResultsFadeActive = false;
   songFinishPending = false;
-  ClearGridCubeRendererReferences("EnterLevel");
-  beatLineSuppressedUpdates = 0;
-  beatLineSuppressionLogBudget = 4;
+  ClearGridCubeRendererReferences();
   if (!MapPolicy::IsGameplayPolicyActive()) {
     // Tutorial is vanilla gameplay with no BeatmapKey. Other alternative
     // modes stay fail-closed; don't trust a stale SongCore selection or just
@@ -1683,7 +1666,7 @@ void EnsureMenuTicker() {
   menuTickerObject = gameObject;
   AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
   // A single asynchronous .bplist download, even if the menu gets reopened.
-  // Keep the whitelist policy active without the alpha.1 diagnostic UI label.
+  // Keep the whitelist map policy active regardless of menu visibility.
   PlaylistWhitelist::StartOnce(nullptr);
 }
 
@@ -1697,7 +1680,6 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   gridEnvironmentActive = false;
   gridEnvironmentName.clear();
   rotationalBeatmapActive = false;
-  rotationalCharacteristic = -1;
   MapPolicy::EndGameplay();
   pendingAlternativeGameplay = false;
   pendingAlternativeMenuAbsentSamples = 0;
@@ -2186,13 +2168,6 @@ void SeeThroughRuntime::MenuTicker::Update() {
   if (++menuTickerFrames % 12 == 0) {
     const bool menuLoaded = IsActualMenuSceneLoaded();
     if (menuLoaded && !menuFeetSourceTransform) CacheGameplayMenuFeet();
-    if (menuLoaded != menuSceneLoadedLastReported) {
-      menuSceneLoadedLastReported = menuLoaded;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "MENU_TICKER sceneLoaded=%d inMainMenu=%d pendingAlternative=%d",
-                          menuLoaded, inMainMenu, pendingAlternativeGameplay);
-    }
-
     if (pendingAlternativeGameplay && !menuLoaded) {
       if (++pendingAlternativeMenuAbsentSamples >= 2) {
         __android_log_print(ANDROID_LOG_INFO, "Transparency",
@@ -2298,9 +2273,7 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
   // Exact Beat Saber 1.45.3 characteristic values: 4 = 360Degree,
   // 5 = 90Degree. Other characteristics (including Standard) are untouched.
   rotationalBeatmapActive = false;
-  rotationalCharacteristic = -1;
   if (sceneData && sceneData->beatmapLevel) {
-    rotationalCharacteristic = static_cast<int>(sceneData->beatmapKey.characteristic);
     rotationalBeatmapActive =
         sceneData->beatmapKey.characteristic == ::GlobalNamespace::BeatmapCharacteristic::Degree90 ||
         sceneData->beatmapKey.characteristic == ::GlobalNamespace::BeatmapCharacteristic::Degree360;
@@ -2310,10 +2283,6 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
   } else {
     MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
   }
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "BEAT_LINE launched characteristic=%d rotational=%d passthroughAllowed=%d",
-                      rotationalCharacteristic, rotationalBeatmapActive,
-                      gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough());
   EnterLevel("GameplayCoreInstaller");
 }
 
@@ -2358,7 +2327,7 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
     changedCameras.clear();
-    ClearGridCubeRendererReferences("EnvironmentSceneSetup replaced scene");
+    ClearGridCubeRendererReferences();
     alternativeGameplayCleanupPasses = 0;
     alternativeGameplayCleanupAttempts = 0;
     gameplayFallbackTick = 0;
@@ -2389,11 +2358,6 @@ MAKE_HOOK_MATCH(GridCube_Renderer_set_enabled, &::UnityEngine::Renderer::set_ena
   if (enabled && !restoringGridCubeRenderers && gridEnvironmentActive &&
       inLevel && EffectShouldRun() && IsTrackedGridCubeRenderer(self)) {
     enabled = false;
-    ++gridCubeEnableSuppressed;
-    if (gridCubeEnableSuppressed <= 8)
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "GRID_CUBE_BLOCK_REENABLE session=%d count=%d",
-                          gameplaySessionId, gridCubeEnableSuppressed);
   }
   GridCube_Renderer_set_enabled(self, enabled);
 }
@@ -2414,12 +2378,6 @@ MAKE_HOOK_MATCH(BeatLine_ManualUpdate, &::GlobalNamespace::BeatLine::ManualUpdat
   if (color.a <= 0.0f) return;
   color.a = 0.0f;
   bloomLight->set_color(color);
-  ++beatLineSuppressedUpdates;
-  if (beatLineSuppressionLogBudget-- > 0) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "BEAT_LINE suppressed visual characteristic=%d session=%d count=%d",
-                        rotationalCharacteristic, gameplaySessionId, beatLineSuppressedUpdates);
-  }
 }
 
 // Observe actual normalized energy loss rather than the kind of note event.
@@ -2449,9 +2407,6 @@ MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
     outlineDamageFlashActive = false;
     outlineCriticalPulseActive = false;
     outlineRecoveryFadeActive = false;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-        "OUTLINE_HEALTH death energy=%.3f rampFrom=%.3f duration=%.2f",
-        after, outlineDeathRampFrom, kOutlineDeathRampDuration);
     // Preserve just the intent until we know the game really shows a failed
     // ResultsViewController. This survives ExitLevel's normal cleanup.
     failureResultsPending = true;
@@ -2467,8 +2422,6 @@ MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
     outlineCriticalPulseActive = true;
     outlineCriticalPulseStartedAt = now;
     outlineRecoveryFadeActive = false;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-        "OUTLINE_HEALTH critical=1 energy=%.3f", after);
   } else if (!critical && outlineCriticalPulseActive) {
     // Capture the current (possibly combined) flash/pulse before stopping
     // either so the recovery fade has no instant jump to black.
@@ -2477,19 +2430,12 @@ MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
     outlineRecoveryFadeActive = outlineRecoveryFadeFrom > 0.0001f;
     outlineCriticalPulseActive = false;
     outlineDamageFlashActive = false;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-        "OUTLINE_HEALTH critical=0 energy=%.3f fadeFrom=%.3f",
-        after, outlineRecoveryFadeFrom);
   }
 
   if (after < before - 0.0001f) {
     outlineDamageFlashActive = true;
     outlineDamageFlashStartedAt = now;
     outlineRecoveryFadeActive = false;
-    if (outlineHealthEventLogBudget-- > 0)
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-          "OUTLINE_HEALTH loss before=%.3f after=%.3f delta=%.3f",
-          before, after, after - before);
   }
 
   if (passthroughLayer &&
