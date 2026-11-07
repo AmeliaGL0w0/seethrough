@@ -1832,7 +1832,8 @@ void RegisterGameplaySetupToggle() {
 void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
   if (!viewRoot) return;
   auto container = BSML::Lite::CreateScrollableSettingsContainer(viewRoot);
-  auto settingsParent = container ? container->get_transform() : viewRoot;
+  ::UnityEngine::Transform* settingsParent = container
+      ? static_cast<::UnityEngine::Transform*>(container->get_transform()) : viewRoot;
   // Existing customization settings, moved out of the Solo Mods tab.
           // Quest BSML's ScrollViewContentContainer has childControlHeight=false.
           // LayoutElement preferredHeight ALONE is ignored there: the scroll
