@@ -1016,15 +1016,15 @@ void ApplyEnvironmentAndHudLayout() {
       }
     }
 
-    // Vanilla panel BGs do not reliably render when enabled in all
-    // environments, so do not clone or rescale them. Hide the existing BG
-    // objects using reversible gameplay cleanup. Leave Top and HUD UI intact.
+    // Hide decorative BG and Top panel elements using reversible gameplay
+    // cleanup. Leave the rest of the HUD UI, including text and controls, intact.
     int hiddenHudBackgrounds = 0;
     std::vector<Transform*> backgroundStack{candidate};
     while (!backgroundStack.empty()) {
       auto item = backgroundStack.back();
       backgroundStack.pop_back();
-      if (nameOf(item) == "BG") {
+      const auto& itemName = nameOf(item);
+      if (itemName == "BG" || itemName == "Top") {
         const auto& parentName = nameOf(item->get_parent());
         if (parentName == "EnergyPanel" || parentName == "LeftPanel" ||
             parentName == "RightPanel") {
@@ -1041,7 +1041,7 @@ void ApplyEnvironmentAndHudLayout() {
     }
     if (hiddenHudBackgrounds) {
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "HUD_BG hidden=%d scene=%s",
+                          "HUD_BG_TOP hidden=%d scene=%s",
                           hiddenHudBackgrounds, gridEnvironmentName.c_str());
     }
 
