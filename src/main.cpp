@@ -17,6 +17,7 @@
 #include "GlobalNamespace/EnvironmentSceneSetup.hpp"
 #include "GlobalNamespace/EnvironmentSceneSetupData.hpp"
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
+#include "GlobalNamespace/GameEnergyCounter.hpp"
 #include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
 #include "songcore/shared/SongLoader/CustomBeatmapLevel.hpp"
 #include "bsml/shared/BSML-Lite/Creation/Misc.hpp"
@@ -179,6 +180,23 @@ bool outlineEffectEnabled = false;
 float outlineRed = 0.04f;
 float outlineGreen = 0.62f;
 float outlineBlue = 0.76f;
+
+// Health-reactive outlines are an independent opt-in. Flash + low-energy
+// pulse are added to the saved base RGB (clamped to [0,1]), never written
+// back into the user's static outline settings.
+bool outlineHealthFlashEnabled = false;
+bool outlineDamageFlashActive = false;
+bool outlineCriticalPulseActive = false;
+std::chrono::steady_clock::time_point outlineDamageFlashStartedAt{};
+std::chrono::steady_clock::time_point outlineCriticalPulseStartedAt{};
+int outlineDynamicStyleLogBudget = 8;
+int outlineHealthEventLogBudget = 18;
+
+void ResetHealthOutlineAnimation() {
+  outlineDamageFlashActive = false;
+  outlineCriticalPulseActive = false;
+}
+
 // BSML's scrollable settings container lays out direct children correctly.
  // Nested VerticalLayoutGroups did not reserve height and made all sliders overlap.
  // Keep the individual slider GameObjects as direct rows; only toggle their visibility.
@@ -297,36 +315,78 @@ void PublishPassthroughForScene(bool enabled) {
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
 
-void ApplyPassthroughVisualStyle() {
-  if (!passthroughLayer) return;
-  // Our first approximation of a cyan-on-dark outline: use Meta's supported
-  // reconstructed-passthrough edge highlighting instead of reading/extracting
-  // the raw camera frame or copying another application's implementation.
-  // Keep the existing LUT, opacity and user-controlled brightness/contrast
-  // untouched so the user can tune the dark background independently.
+// Interpolates the requested keyframes; the 1.00s pulse keyframe loops to
+// 0.00s as specified for the initial tuning pass (including that wrap).
+float CriticalPulseRed(double elapsed) {
+  double t = std::fmod(std::max(0.0, elapsed), 1.0);
+  if (t < 0.25) return static_cast<float>(0.3 * t / 0.25);
+  if (t < 0.50) return static_cast<float>(0.3 + 0.2 * (t - 0.25) / 0.25);
+  if (t < 0.75) return static_cast<float>(0.5 - 0.2 * (t - 0.50) / 0.25);
+  return static_cast<float>(0.3 + 0.2 * (t - 0.75) / 0.25);
+}
+
+// Returns true only if the OVR style changed, so the persistent ticker can
+// synchronize dynamic updates without redundant per-frame overlay writes.
+bool ApplyPassthroughVisualStyle() {
+  if (!passthroughLayer) return false;
+
+  // The existing RGB/HSL/HSV, brightness and contrast LUT is independent.
   SeeThroughColor::Apply(passthroughLayer);
+  const auto now = std::chrono::steady_clock::now();
+  float dynamicRed = 0.0f;
+  bool dynamicOutlineActive = false;
+  if (outlineHealthFlashEnabled && inLevel) {
+    if (outlineDamageFlashActive) {
+      const double seconds = std::chrono::duration<double>(
+          now - outlineDamageFlashStartedAt).count();
+      if (seconds < 0.50) {
+        dynamicRed += 0.8f * (1.0f - static_cast<float>(seconds / 0.50));
+        dynamicOutlineActive = true;
+      } else {
+        outlineDamageFlashActive = false;
+      }
+    }
+    if (outlineCriticalPulseActive) {
+      const double seconds = std::chrono::duration<double>(
+          now - outlineCriticalPulseStartedAt).count();
+      dynamicRed += CriticalPulseRed(seconds);
+      dynamicOutlineActive = true;
+    }
+  }
+
+  const bool effectiveEnabled = outlineEffectEnabled || dynamicOutlineActive;
+  const float desiredRed = std::clamp(
+      (outlineEffectEnabled ? outlineRed : 0.0f) + dynamicRed, 0.0f, 1.0f);
+  const float desiredGreen = outlineEffectEnabled ? outlineGreen : 0.0f;
+  const float desiredBlue = outlineEffectEnabled ? outlineBlue : 0.0f;
   bool styleChanged = false;
-  if (passthroughLayer->get_edgeRenderingEnabled() != outlineEffectEnabled) {
-    passthroughLayer->set_edgeRenderingEnabled(outlineEffectEnabled);
+  const bool toggleChanged =
+      passthroughLayer->get_edgeRenderingEnabled() != effectiveEnabled;
+  if (toggleChanged) {
+    passthroughLayer->set_edgeRenderingEnabled(effectiveEnabled);
     styleChanged = true;
   }
-  if (outlineEffectEnabled) {
+  if (effectiveEnabled) {
     const auto current = passthroughLayer->get_edgeColor();
     const auto same = [](float a, float b) { return std::abs(a - b) < 0.0001f; };
-    if (!same(current.r, outlineRed) || !same(current.g, outlineGreen) ||
-        !same(current.b, outlineBlue) || !same(current.a, 1.0f)) {
-      passthroughLayer->set_edgeColor(
-          ::UnityEngine::Color(outlineRed, outlineGreen, outlineBlue, 1.0f));
+    if (!same(current.r, desiredRed) || !same(current.g, desiredGreen) ||
+        !same(current.b, desiredBlue) || !same(current.a, 1.0f)) {
+      passthroughLayer->set_edgeColor(::UnityEngine::Color(
+          desiredRed, desiredGreen, desiredBlue, 1.0f));
       styleChanged = true;
     }
   }
+
   if (styleChanged) {
     passthroughLayer->SetStyleDirty();
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "OUTLINE_STYLE enabled=%d rgb=%.2f,%.2f,%.2f brightness=%.2f contrast=%.2f",
-                        outlineEffectEnabled, outlineRed, outlineGreen, outlineBlue,
-                        colorSettings.brightness, colorSettings.contrast);
+    // Pulse/flash update every frame; avoid spamming logcat at 90/120 Hz.
+    if (toggleChanged || !dynamicOutlineActive || outlineDynamicStyleLogBudget-- > 0)
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+          "OUTLINE_STYLE enabled=%d base=%d health=%d boost=%.3f rgb=%.3f,%.3f,%.3f",
+          effectiveEnabled, outlineEffectEnabled, dynamicOutlineActive, dynamicRed,
+          desiredRed, desiredGreen, desiredBlue);
   }
+  return styleChanged;
 }
 
 void LogPassthroughRuntimeState(char const* context) {
@@ -1649,6 +1709,7 @@ void DisableEffect(bool gameplaySceneAlreadyUnloaded = false, bool enteringLevel
   // on objects destroyed by that unload. Discard these stale scene references.
   if (exitTraceActive) AndroidInfo("EXIT_TRACE begin overlay disable");
   SetPassthroughVisible(false);
+  ResetHealthOutlineAnimation();
   if (exitTraceActive) AndroidInfo("EXIT_TRACE completed overlay disable; begin camera restore");
   RestoreGridCubeVisuals(gameplaySceneAlreadyUnloaded);
   if (gameplaySceneAlreadyUnloaded) {
@@ -2025,6 +2086,29 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
           RefreshOutlineRows();
           addSpacer(6.0f);
 
+          // Health effects work independently of the static outline. Do not
+          // hide this toggle with outlineColorRows: users can opt into red
+          // flashes/pulses while regular colored outlines are disabled.
+          auto healthFlashToggle = BSML::Lite::CreateToggle(
+              settingsParent, "Outline flash on health loss",
+              outlineHealthFlashEnabled, [](bool enabled) {
+                outlineHealthFlashEnabled = enabled;
+                getModConfig().OutlineHealthFlash.SetValue(enabled);
+                ResetHealthOutlineAnimation();
+                if (EffectShouldRun() && passthroughLayer) {
+                  ApplyPassthroughVisualStyle();
+                  passthroughLayer->SyncToOverlay();
+                }
+              });
+          if (healthFlashToggle) {
+            healthFlashToggle->get_gameObject()->set_name(
+                "SeeThroughOutlineHealthFlashToggle");
+            BSML::Lite::AddHoverHint(healthFlashToggle->get_transform(),
+                "Flash red whenever your energy decreases; pulse red at 35% health or below. "
+                "Also works without regular outlines and adds red to your chosen outline color.");
+          }
+          addSpacer(6.0f);
+
           // Mode-specific groups are toggled, not regenerated. Each mode retains
           // its saved adjustments when the dropdown switches color spaces.
           static std::array<std::string_view, 3> modes = {"RGB", "HSL", "HSV"};
@@ -2165,6 +2249,13 @@ void SeeThroughRuntime::CustomizationFlowCoordinator::BackButtonWasPressed(
 
 void SeeThroughRuntime::MenuTicker::Update() {
   FreezeGuard::Pulse();
+  // Animate only while active: no hierarchy scans, and no overlay sync when
+  // the red style hasn't changed. Works even for alternative game managers.
+  if ((outlineDamageFlashActive || outlineCriticalPulseActive) &&
+      outlineHealthFlashEnabled && inLevel && EffectShouldRun() && passthroughLayer) {
+    if (ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+  }
   if (!boundarySuppressionDesired && !boundarySuppressionConfirmed) {
     RequestBoundarySuppression(false, "TickerRestoreRetry");
   }
@@ -2491,6 +2582,52 @@ MAKE_HOOK_MATCH(BeatLine_ManualUpdate, &::GlobalNamespace::BeatLine::ManualUpdat
   }
 }
 
+// Observe actual normalized energy loss rather than the kind of note event.
+// This also captures obstacle drain and bombs. Read the value on both sides of
+// Beat Saber's own update so no-fail or zero-change events don't fake damage.
+MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
+                &::GlobalNamespace::GameEnergyCounter::ProcessEnergyChange,
+                void, ::GlobalNamespace::GameEnergyCounter* self, float energyChange) {
+  if (!self || !outlineHealthFlashEnabled || !inLevel || !EffectShouldRun()) {
+    GameEnergyCounter_ProcessEnergyChange(self, energyChange);
+    return;
+  }
+
+  const float before = self->get_energy();
+  GameEnergyCounter_ProcessEnergyChange(self, energyChange);
+  const float after = self->get_energy();
+  if (!std::isfinite(before) || !std::isfinite(after)) return;
+
+  const auto now = std::chrono::steady_clock::now();
+  const bool critical = after <= 0.35f;
+  if (critical && !outlineCriticalPulseActive) {
+    outlineCriticalPulseActive = true;
+    outlineCriticalPulseStartedAt = now;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+        "OUTLINE_HEALTH critical=1 energy=%.3f", after);
+  } else if (!critical && outlineCriticalPulseActive) {
+    outlineCriticalPulseActive = false;
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+        "OUTLINE_HEALTH critical=0 energy=%.3f", after);
+  }
+
+  if (after < before - 0.0001f) {
+    outlineDamageFlashActive = true;
+    outlineDamageFlashStartedAt = now;
+    if (outlineHealthEventLogBudget-- > 0)
+      __android_log_print(ANDROID_LOG_INFO, "Transparency",
+          "OUTLINE_HEALTH loss before=%.3f after=%.3f delta=%.3f",
+          before, after, after - before);
+  }
+
+  if (passthroughLayer &&
+      (outlineDamageFlashActive || outlineCriticalPulseActive ||
+       outlineEffectEnabled)) {
+    if (ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+  }
+}
+
 MAKE_HOOK_MATCH(StandardLevelGameplayManager_Update, &::GlobalNamespace::StandardLevelGameplayManager::Update, void, ::GlobalNamespace::StandardLevelGameplayManager* self) {
   StandardLevelGameplayManager_Update(self);
 
@@ -2574,6 +2711,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   outlineRed = std::clamp(getModConfig().OutlineRed.GetValue(), 0.0f, 1.0f);
   outlineGreen = std::clamp(getModConfig().OutlineGreen.GetValue(), 0.0f, 1.0f);
   outlineBlue = std::clamp(getModConfig().OutlineBlue.GetValue(), 0.0f, 1.0f);
+  outlineHealthFlashEnabled = getModConfig().OutlineHealthFlash.GetValue();
   colorSettings.mode = static_cast<SeeThroughColor::Mode>(
       std::clamp(getModConfig().ColorMode.GetValue(), 0, 2));
   colorSettings.rgbRed = std::clamp(getModConfig().RgbRed.GetValue(), 0.0f, 2.0f);
@@ -2611,6 +2749,7 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   INSTALL_HOOK(PaperLogger, GridCube_Renderer_set_enabled);
   INSTALL_HOOK(PaperLogger, GridCube_ColorWasSet);
   INSTALL_HOOK(PaperLogger, BeatLine_ManualUpdate);
+  INSTALL_HOOK(PaperLogger, GameEnergyCounter_ProcessEnergyChange);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_Update);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_HandleSongDidFinish);
   INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_OnDestroy);
