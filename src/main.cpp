@@ -38,6 +38,7 @@
 #include "GlobalNamespace/TubeBloomPrePassLight.hpp"
 #include "scotland2/shared/modloader.h"
 #include "UnityEngine/Camera.hpp"
+#include "UnityEngine/CanvasGroup.hpp"
 #include "UnityEngine/CameraClearFlags.hpp"
 #include "UnityEngine/Behaviour.hpp"
 #include "UnityEngine/Color.hpp"
@@ -181,20 +182,37 @@ float outlineRed = 0.04f;
 float outlineGreen = 0.62f;
 float outlineBlue = 0.76f;
 
-// Health-reactive outlines are an independent opt-in. Flash + low-energy
-// pulse are added to the saved base RGB (clamped to [0,1]), never written
-// back into the user's static outline settings.
+// Static RGB outlines and health-reactive red outlines are mutually exclusive.
+// Keep animations ephemeral and never write them into the saved RGB values.
 bool outlineHealthFlashEnabled = false;
 bool outlineDamageFlashActive = false;
 bool outlineCriticalPulseActive = false;
+bool outlineRecoveryFadeActive = false;
+float outlineRecoveryFadeFrom = 0.0f;
 std::chrono::steady_clock::time_point outlineDamageFlashStartedAt{};
 std::chrono::steady_clock::time_point outlineCriticalPulseStartedAt{};
+std::chrono::steady_clock::time_point outlineRecoveryFadeStartedAt{};
 int outlineDynamicStyleLogBudget = 8;
 int outlineHealthEventLogBudget = 18;
 
 void ResetHealthOutlineAnimation() {
   outlineDamageFlashActive = false;
   outlineCriticalPulseActive = false;
+  outlineRecoveryFadeActive = false;
+  outlineRecoveryFadeFrom = 0.0f;
+}
+
+void EnforceExclusiveOutlineConfig(char const* context) {
+  // Invalid combinations can be introduced by manually editing the config.
+  // Fail closed: neither option wins. Persist the safe state for next launch.
+  if (!outlineEffectEnabled || !outlineHealthFlashEnabled) return;
+  outlineEffectEnabled = false;
+  outlineHealthFlashEnabled = false;
+  ResetHealthOutlineAnimation();
+  getModConfig().OutlineEffect.SetValue(false);
+  getModConfig().OutlineHealthFlash.SetValue(false);
+  __android_log_print(ANDROID_LOG_WARN, "Transparency",
+      "OUTLINE_CONFIG_CONFLICT source=%s both enabled; reset both OFF", context);
 }
 
 // BSML's scrollable settings container lays out direct children correctly.
@@ -204,12 +222,30 @@ std::array<::UnityW<::UnityEngine::GameObject>, 3> rgbModeRows{};
 std::array<::UnityW<::UnityEngine::GameObject>, 3> hslModeRows{};
 std::array<::UnityW<::UnityEngine::GameObject>, 3> hsvModeRows{};
 std::array<::UnityW<::UnityEngine::GameObject>, 3> outlineColorRows{};
+::UnityW<::UnityEngine::CanvasGroup> outlineToggleGroup;
+::UnityW<::UnityEngine::CanvasGroup> outlineHealthToggleGroup;
 
 void RefreshOutlineRows() {
   // The outline RGB settings are separate from the main passthrough RGB mode.
   // Keep them in the normal scroll layout, but only show them when enabled.
   for (auto& row : outlineColorRows)
     if (row) row->SetActive(outlineEffectEnabled);
+}
+
+void RefreshOutlineModeControls() {
+  RefreshOutlineRows();
+  // A CanvasGroup greys out the entire BSML row and blocks its child toggle.
+  // Callback guards below independently enforce the same rule.
+  if (outlineToggleGroup) {
+    outlineToggleGroup->set_alpha(outlineHealthFlashEnabled ? 0.45f : 1.0f);
+    outlineToggleGroup->set_interactable(!outlineHealthFlashEnabled);
+    outlineToggleGroup->set_blocksRaycasts(!outlineHealthFlashEnabled);
+  }
+  if (outlineHealthToggleGroup) {
+    outlineHealthToggleGroup->set_alpha(outlineEffectEnabled ? 0.45f : 1.0f);
+    outlineHealthToggleGroup->set_interactable(!outlineEffectEnabled);
+    outlineHealthToggleGroup->set_blocksRaycasts(!outlineEffectEnabled);
+  }
 }
 
 void RefreshModeGroups() {
@@ -315,14 +351,45 @@ void PublishPassthroughForScene(bool enabled) {
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
 
-// Interpolates the requested keyframes; the 1.00s pulse keyframe loops to
-// 0.00s as specified for the initial tuning pass (including that wrap).
+constexpr float kOutlineMissFlashDuration = 0.80f;
+constexpr float kOutlineRecoveryFadeDuration = 0.80f;
+
+// Seamless linear triangle pulse: no return to black while energy is critical.
+// t=0.00: 0.45, t=0.50: 0.80, t=1.00: 0.45, repeating.
 float CriticalPulseRed(double elapsed) {
-  double t = std::fmod(std::max(0.0, elapsed), 1.0);
-  if (t < 0.25) return static_cast<float>(0.3 * t / 0.25);
-  if (t < 0.50) return static_cast<float>(0.3 + 0.2 * (t - 0.25) / 0.25);
-  if (t < 0.75) return static_cast<float>(0.5 - 0.2 * (t - 0.50) / 0.25);
-  return static_cast<float>(0.3 + 0.2 * (t - 0.75) / 0.25);
+  const float t = static_cast<float>(
+      std::fmod(std::max(0.0, elapsed), 1.0));
+  if (t < 0.50f) return 0.45f + 0.35f * (t / 0.50f);
+  return 0.80f - 0.35f * ((t - 0.50f) / 0.50f);
+}
+
+// Calculate the currently visible health red before switching animation
+// modes so recovery can fade from the exact current pulse/flash intensity.
+float EvaluateHealthOutlineRed(std::chrono::steady_clock::time_point now) {
+  float red = 0.0f;
+  if (outlineDamageFlashActive) {
+    const double seconds = std::chrono::duration<double>(
+        now - outlineDamageFlashStartedAt).count();
+    if (seconds < kOutlineMissFlashDuration)
+      red = 1.0f - static_cast<float>(seconds / kOutlineMissFlashDuration);
+    else
+      outlineDamageFlashActive = false;
+  }
+  if (outlineCriticalPulseActive) {
+    const double seconds = std::chrono::duration<double>(
+        now - outlineCriticalPulseStartedAt).count();
+    red = std::max(red, CriticalPulseRed(seconds));
+  }
+  if (outlineRecoveryFadeActive) {
+    const double seconds = std::chrono::duration<double>(
+        now - outlineRecoveryFadeStartedAt).count();
+    if (seconds < kOutlineRecoveryFadeDuration)
+      red = std::max(red, outlineRecoveryFadeFrom *
+          (1.0f - static_cast<float>(seconds / kOutlineRecoveryFadeDuration)));
+    else
+      outlineRecoveryFadeActive = false;
+  }
+  return std::clamp(red, 0.0f, 1.0f);
 }
 
 // Returns true only if the OVR style changed, so the persistent ticker can
@@ -332,31 +399,16 @@ bool ApplyPassthroughVisualStyle() {
 
   // The existing RGB/HSL/HSV, brightness and contrast LUT is independent.
   SeeThroughColor::Apply(passthroughLayer);
+  EnforceExclusiveOutlineConfig("ApplyPassthroughVisualStyle");
   const auto now = std::chrono::steady_clock::now();
-  float dynamicRed = 0.0f;
-  bool dynamicOutlineActive = false;
-  if (outlineHealthFlashEnabled && inLevel) {
-    if (outlineDamageFlashActive) {
-      const double seconds = std::chrono::duration<double>(
-          now - outlineDamageFlashStartedAt).count();
-      if (seconds < 0.50) {
-        dynamicRed += 0.8f * (1.0f - static_cast<float>(seconds / 0.50));
-        dynamicOutlineActive = true;
-      } else {
-        outlineDamageFlashActive = false;
-      }
-    }
-    if (outlineCriticalPulseActive) {
-      const double seconds = std::chrono::duration<double>(
-          now - outlineCriticalPulseStartedAt).count();
-      dynamicRed += CriticalPulseRed(seconds);
-      dynamicOutlineActive = true;
-    }
-  }
+  const float dynamicRed =
+      (outlineHealthFlashEnabled && inLevel) ? EvaluateHealthOutlineRed(now) : 0.0f;
+  const bool dynamicOutlineActive = dynamicRed > 0.0001f ||
+      (outlineHealthFlashEnabled && inLevel && outlineCriticalPulseActive);
 
+  // Exclusive modes: use either the user's static RGB or the health red.
   const bool effectiveEnabled = outlineEffectEnabled || dynamicOutlineActive;
-  const float desiredRed = std::clamp(
-      (outlineEffectEnabled ? outlineRed : 0.0f) + dynamicRed, 0.0f, 1.0f);
+  const float desiredRed = outlineEffectEnabled ? outlineRed : dynamicRed;
   const float desiredGreen = outlineEffectEnabled ? outlineGreen : 0.0f;
   const float desiredBlue = outlineEffectEnabled ? outlineBlue : 0.0f;
   bool styleChanged = false;
@@ -2038,18 +2090,23 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
 
           auto outlineToggle = BSML::Lite::CreateToggle(
               settingsParent, "Outline Effect", outlineEffectEnabled, [](bool enabled) {
+                if (enabled && outlineHealthFlashEnabled) return;
                 outlineEffectEnabled = enabled;
                 getModConfig().OutlineEffect.SetValue(enabled);
-                RefreshOutlineRows();
+                RefreshOutlineModeControls();
                 if (EffectShouldRun() && passthroughLayer) {
                   ApplyPassthroughVisualStyle();
                   passthroughLayer->SyncToOverlay();
                 }
               });
           if (outlineToggle) {
-            outlineToggle->get_gameObject()->set_name("SeeThroughOutlineEffectToggle");
+            auto toggleObject = outlineToggle->get_gameObject();
+            toggleObject->set_name("SeeThroughOutlineEffectToggle");
+            outlineToggleGroup = toggleObject->GetComponent<::UnityEngine::CanvasGroup*>();
+            if (!outlineToggleGroup)
+              outlineToggleGroup = toggleObject->AddComponent<::UnityEngine::CanvasGroup*>();
             BSML::Lite::AddHoverHint(outlineToggle->get_transform(),
-                "Highlight real-world edges using your own RGB color. Brightness and contrast remain freely adjustable.");
+                "Use custom RGB outlines. Mutually exclusive with health-reactive outlines; brightness and contrast stay adjustable.");
           }
           // Independent edge color controls; no interaction with the existing
           // RGB/HSL/HSV feed tint or brightness/contrast slider values.
@@ -2086,27 +2143,32 @@ void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
           RefreshOutlineRows();
           addSpacer(6.0f);
 
-          // Health effects work independently of the static outline. Do not
-          // hide this toggle with outlineColorRows: users can opt into red
-          // flashes/pulses while regular colored outlines are disabled.
+          // Keep both mode toggles visible, but grey out the unavailable one.
+          // These controls are exclusive; health red never adds to static RGB.
           auto healthFlashToggle = BSML::Lite::CreateToggle(
               settingsParent, "Outline flash on health loss",
               outlineHealthFlashEnabled, [](bool enabled) {
+                if (enabled && outlineEffectEnabled) return;
                 outlineHealthFlashEnabled = enabled;
                 getModConfig().OutlineHealthFlash.SetValue(enabled);
                 ResetHealthOutlineAnimation();
+                RefreshOutlineModeControls();
                 if (EffectShouldRun() && passthroughLayer) {
                   ApplyPassthroughVisualStyle();
                   passthroughLayer->SyncToOverlay();
                 }
               });
           if (healthFlashToggle) {
-            healthFlashToggle->get_gameObject()->set_name(
-                "SeeThroughOutlineHealthFlashToggle");
+            auto toggleObject = healthFlashToggle->get_gameObject();
+            toggleObject->set_name("SeeThroughOutlineHealthFlashToggle");
+            outlineHealthToggleGroup = toggleObject->GetComponent<::UnityEngine::CanvasGroup*>();
+            if (!outlineHealthToggleGroup)
+              outlineHealthToggleGroup = toggleObject->AddComponent<::UnityEngine::CanvasGroup*>();
             BSML::Lite::AddHoverHint(healthFlashToggle->get_transform(),
-                "Flash red whenever your energy decreases; pulse red at 35% health or below. "
-                "Also works without regular outlines and adds red to your chosen outline color.");
+                "Flash red on energy loss, pulse between 0.45 and 0.8 red at 35% energy or below, "
+                "and smoothly fade out when health recovers. Mutually exclusive with custom RGB outlines.");
           }
+          RefreshOutlineModeControls();
           addSpacer(6.0f);
 
           // Mode-specific groups are toggled, not regenerated. Each mode retains
@@ -2251,7 +2313,8 @@ void SeeThroughRuntime::MenuTicker::Update() {
   FreezeGuard::Pulse();
   // Animate only while active: no hierarchy scans, and no overlay sync when
   // the red style hasn't changed. Works even for alternative game managers.
-  if ((outlineDamageFlashActive || outlineCriticalPulseActive) &&
+  if ((outlineDamageFlashActive || outlineCriticalPulseActive ||
+       outlineRecoveryFadeActive) &&
       outlineHealthFlashEnabled && inLevel && EffectShouldRun() && passthroughLayer) {
     if (ApplyPassthroughVisualStyle())
       passthroughLayer->SyncToOverlay();
@@ -2603,17 +2666,26 @@ MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
   if (critical && !outlineCriticalPulseActive) {
     outlineCriticalPulseActive = true;
     outlineCriticalPulseStartedAt = now;
+    outlineRecoveryFadeActive = false;
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
         "OUTLINE_HEALTH critical=1 energy=%.3f", after);
   } else if (!critical && outlineCriticalPulseActive) {
+    // Capture the current (possibly combined) flash/pulse before stopping
+    // either so the recovery fade has no instant jump to black.
+    outlineRecoveryFadeFrom = EvaluateHealthOutlineRed(now);
+    outlineRecoveryFadeStartedAt = now;
+    outlineRecoveryFadeActive = outlineRecoveryFadeFrom > 0.0001f;
     outlineCriticalPulseActive = false;
+    outlineDamageFlashActive = false;
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
-        "OUTLINE_HEALTH critical=0 energy=%.3f", after);
+        "OUTLINE_HEALTH critical=0 energy=%.3f fadeFrom=%.3f",
+        after, outlineRecoveryFadeFrom);
   }
 
   if (after < before - 0.0001f) {
     outlineDamageFlashActive = true;
     outlineDamageFlashStartedAt = now;
+    outlineRecoveryFadeActive = false;
     if (outlineHealthEventLogBudget-- > 0)
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
           "OUTLINE_HEALTH loss before=%.3f after=%.3f delta=%.3f",
@@ -2622,7 +2694,7 @@ MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
 
   if (passthroughLayer &&
       (outlineDamageFlashActive || outlineCriticalPulseActive ||
-       outlineEffectEnabled)) {
+       outlineRecoveryFadeActive)) {
     if (ApplyPassthroughVisualStyle())
       passthroughLayer->SyncToOverlay();
   }
@@ -2712,6 +2784,7 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   outlineGreen = std::clamp(getModConfig().OutlineGreen.GetValue(), 0.0f, 1.0f);
   outlineBlue = std::clamp(getModConfig().OutlineBlue.GetValue(), 0.0f, 1.0f);
   outlineHealthFlashEnabled = getModConfig().OutlineHealthFlash.GetValue();
+  EnforceExclusiveOutlineConfig("setup");
   colorSettings.mode = static_cast<SeeThroughColor::Mode>(
       std::clamp(getModConfig().ColorMode.GetValue(), 0, 2));
   colorSettings.rgbRed = std::clamp(getModConfig().RgbRed.GetValue(), 0.0f, 2.0f);
