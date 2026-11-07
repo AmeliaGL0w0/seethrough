@@ -131,10 +131,7 @@ int songFinishOverlayTicks = 0;
 bool gridEnvironmentActive = false;
 std::string gridEnvironmentName;
 int gridCubeScanBudget = 0;
-int gridCubeScanNumber = 0;
-int gridCubeLogBudget = 0;
 int gridCubeEnableSuppressed = 0;
-int gridCubeGroupsLeft = 0, gridCubeGroupsRight = 0, gridCubeGroupsFront = 0;
 struct GridCubeRendererState {
   ::UnityW<::UnityEngine::Renderer> renderer;
   bool originallyEnabled;
@@ -318,8 +315,6 @@ bool RingScanWindowOpen() {
          std::chrono::steady_clock::now() - ringScanWindowStart <
              std::chrono::seconds(1);
 }
-int ringScanLogBudget = 12;
-int ringScanPathLogBudget = 10;
 int gameplaySessionId = 0;
 int gameplayFallbackTick = 0;
 int gameplayFallbackLogBudget = 24;
@@ -873,31 +868,13 @@ void HideGameplayTrackLaneRings() {
   if (!ringScanWindowStarted) {
     ringScanWindowStart = std::chrono::steady_clock::now();
     ringScanWindowStarted = true;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TRACK_RING_WINDOW first scan started session=%d", gameplaySessionId);
   }
+
   auto rings = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::TrackLaneRing*>(true);
-  int detected = 0;
-  int active = 0;
-  int hidden = 0;
   for (auto ring : rings) {
     if (!ring) continue;
-    ++detected;
     auto go = ring->get_gameObject();
-    if (!go) continue;
-    auto tr = go->get_transform();
-    if (ringScanPathLogBudget > 0 && tr) {
-      --ringScanPathLogBudget;
-      auto parent = tr->get_parent();
-      const std::string name = ObjectName(go);
-      const std::string parentName = ObjectName(parent);
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "TRACK_RING path=%s/%s activeSelf=%d activeHierarchy=%d",
-                          parentName.c_str(), name.c_str(), go->get_activeSelf(),
-                          go->get_activeInHierarchy());
-    }
-    if (!go->get_activeSelf()) continue;
-    ++active;
+    if (!go || !go->get_activeSelf()) continue;
     bool tracked = false;
     for (auto existing : hiddenSceneObjects) {
       if (existing && existing.operator->() == static_cast<::UnityEngine::GameObject*>(go)) {
@@ -907,21 +884,11 @@ void HideGameplayTrackLaneRings() {
     }
     if (!tracked) hiddenSceneObjects.push_back(go);
     go->SetActive(false);
-    ++hidden;
-  }
-  if (hidden || ringScanLogBudget > 0) {
-    if (ringScanLogBudget > 0) --ringScanLogBudget;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "TRACK_RING_SCAN detected=%d active=%d hidden=%d tick=%d",
-                        detected, active, hidden, ringScanTick);
   }
 }
 
-// Alpha.3 preserves all GridEnvironment GameObjects, animation/event/FloatFX
-// controllers. Suppress the MeshRenderers and TubeBloomPrePassLight colors.
-// Exact root names are verified against EnvInfo 0.12.8.
-//
-// Searches are bounded to three setup passes per scene load, never per-frame.
+// Preserve GridEnvironment objects and controllers; hide only targeted renderers
+// and TubeBloomPrePassLight visuals during a bounded level-entry scan.
 // EnvInfo 0.12.8: six direct children of GridEnvironment/Environment,
 // at sibling indices 25-30. Only these exact roots are suppressed.
 enum class GridCubeSide { None, Left, Right, Front };
@@ -959,11 +926,8 @@ void ClearGridCubeRendererReferences(char const* reason) {
                       "GRID_CUBE reset refs reason=%s tracked=%zu blockedEnable=%d",
                       reason, gridCubeRenderers.size(), gridCubeEnableSuppressed);
   gridCubeRenderers.clear();
-  gridCubeScanNumber = 0;
   gridCubeScanBudget = 3;
-  gridCubeLogBudget = 60;
   gridCubeEnableSuppressed = 0;
-  gridCubeGroupsLeft = gridCubeGroupsRight = gridCubeGroupsFront = 0;
 }
 
 void RestoreGridCubeVisuals(bool sceneAlreadyUnloaded) {
@@ -1007,69 +971,23 @@ void HideGridCubeVisuals() {
   if (!inLevel || !gridEnvironmentActive || !EffectShouldRun() ||
       gridCubeScanBudget <= 0) return;
   --gridCubeScanBudget;
-  ++gridCubeScanNumber;
-  int bloomSuppressed = SuppressGridCubeBloom();
-  int discovered = 0, newlyTracked = 0, newlyDisabled = 0;
-
-  // Diagnostic paths for GRID-01. We log the actual scene objects rather
-  // than assuming that the variant names end in TP.
-  if (gridCubeScanNumber == 1) {
-    auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
-    for (auto item : transforms) {
-      if (!item || gridCubeLogBudget <= 0) continue;
-      const auto name = ToLower(ObjectName(item));
-      if (name.find("cube") == std::string::npos) continue;
-      --gridCubeLogBudget;
-      const std::string path = GridCubePath(item);
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "GRID_CUBE_PROBE path=%s active=%d",
-                          path.c_str(), item->get_gameObject()->get_activeInHierarchy());
-    }
-  }
+  SuppressGridCubeBloom();
 
   auto renderers = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Renderer*>(true);
   for (auto renderer : renderers) {
-    if (!renderer) continue;
-    auto go = renderer->get_gameObject();
-    if (!go) continue;
-    auto transform = go->get_transform();
-    const auto side = GridCubeGroupSide(transform);
-    if (side == GridCubeSide::None) continue;
-    ++discovered;
+    if (!renderer || GridCubeGroupSide(renderer->get_transform()) == GridCubeSide::None)
+      continue;
     if (IsTrackedGridCubeRenderer(renderer)) continue;
     gridCubeRenderers.push_back({renderer, renderer->get_enabled()});
-    ++newlyTracked;
-    if (side == GridCubeSide::Left) ++gridCubeGroupsLeft;
-    if (side == GridCubeSide::Right) ++gridCubeGroupsRight;
-    if (side == GridCubeSide::Front) ++gridCubeGroupsFront;
-    if (renderer->get_enabled()) {
-      renderer->set_enabled(false);
-      ++newlyDisabled;
-    }
-    if (gridCubeLogBudget > 0) {
-      --gridCubeLogBudget;
-      const std::string path = GridCubePath(transform);
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "GRID_CUBE_VISUAL side=%d path=%s originalEnabled=%d",
-                          static_cast<int>(side), path.c_str(),
-                          gridCubeRenderers.back().originallyEnabled);
-    }
+    if (renderer->get_enabled()) renderer->set_enabled(false);
   }
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "GRID_CUBE_SCAN pass=%d discovered=%d newlyTracked=%d newlyDisabled=%d bloomSuppressed=%d total=%zu left=%d right=%d front=%d remaining=%d",
-                      gridCubeScanNumber, discovered, newlyTracked, newlyDisabled, bloomSuppressed,
-                      gridCubeRenderers.size(), gridCubeGroupsLeft, gridCubeGroupsRight,
-                      gridCubeGroupsFront, gridCubeScanBudget);
 }
-
-// End of GridEnvironment alpha.3 renderer lifecycle.
 
 // The Environment child containing a GameHUD is the scene's actual environment
 // root in EnvInfo. This deliberately avoids manipulating unrelated gameplay
 // hierarchy objects or every GameObject named Environment globally.
 
 void ApplyEnvironmentAndHudLayout() {
-  const auto scanStarted = std::chrono::steady_clock::now();
   using Transform = ::UnityEngine::Transform;
   auto transforms = ::UnityEngine::Object::FindObjectsOfType<Transform*>(true);
 
@@ -1283,12 +1201,6 @@ void ApplyEnvironmentAndHudLayout() {
     PaperLogger.info("Environment cleanup: HUD roots={}, positioned={}, deactivated top-level objects={}",
                      hudRoots, hudParts, objectsHidden);
   }
-  const auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::steady_clock::now() - scanStarted).count();
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LEVEL_CLEANUP_TIMING session=%d scene=%s transforms=%zu hudRoots=%d hidden=%d elapsedUs=%lld",
-                      gameplaySessionId, gridEnvironmentName.c_str(), transforms.size(),
-                      hudRoots, objectsHidden, static_cast<long long>(elapsedUs));
 }
 
 void RestoreHiddenSceneObjects() {
@@ -1889,8 +1801,6 @@ void EnterLevel(char const* source) {
   environmentCleanupDelayFrames = 3;
   sceneRefreshPasses = 0;
   ResetRingScanWindow();
-  ringScanLogBudget = 12;
-  ringScanPathLogBudget = 10;
   directOverlayCreateAttemptsRemaining = 24;
   directOverlaySubmitFrameIndex = 0;
   directOverlaySubmitLogsRemaining = 60;
