@@ -640,6 +640,42 @@ std::string ObjectName(::UnityEngine::Object* object) {
   return ToStdString(object->get_name());
 }
 
+// One-shot scene-transition audit for suspected orphaned Meta passthrough
+// overlays. Includes inactive components and separates tracked vs stray
+// passthrough overlays; never called from the per-frame render/ticker paths.
+void AuditPassthroughOverlays(char const* stage) {
+  auto overlays = ::UnityEngine::Object::FindObjectsOfType<::GlobalNamespace::OVROverlay*>(true);
+  auto tracked = GetPassthroughOverlay();
+  auto* trackedRaw = tracked ? static_cast<::GlobalNamespace::OVROverlay*>(tracked) : nullptr;
+  int total = 0;
+  int passthroughCount = 0;
+  int trackedCount = 0;
+  int strayCount = 0;
+  int strayExampleId = 0;
+  for (auto overlay : overlays) {
+    if (!overlay) continue;
+    ++total;
+    auto go = overlay->get_gameObject();
+    const bool passthroughByName = go &&
+        ToLower(ObjectName(go)).find("passthrough") != std::string::npos;
+    const bool passthroughByShape = ::GlobalNamespace::OVROverlay::IsPassthroughShape(
+        overlay->__cordl_internal_get_currentOverlayShape());
+    if (!passthroughByName && !passthroughByShape &&
+        static_cast<::GlobalNamespace::OVROverlay*>(overlay) != trackedRaw) continue;
+    ++passthroughCount;
+    if (static_cast<::GlobalNamespace::OVROverlay*>(overlay) == trackedRaw) {
+      ++trackedCount;
+    } else {
+      ++strayCount;
+      if (strayExampleId == 0) strayExampleId = overlay->GetInstanceID();
+    }
+  }
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+      "OVR_OVERLAY_AUDIT stage=%s session=%d total=%d passthrough=%d tracked=%d stray=%d exampleStrayId=%d",
+      stage, gameplaySessionId, total, passthroughCount, trackedCount,
+      strayCount, strayExampleId);
+}
+
 bool ReadEnabledConfig() {
     return getModConfig().Enabled.GetValue(); // Preserve legacy "enabled" as gameplay enable
 }
@@ -1425,7 +1461,9 @@ void ForcePassthroughLayerLifecycleOnce() {
     passthroughLayer->Awake();
   }
 
-  passthroughLayer->OnEnable();
+  // Unity invokes OnEnable on the inactive->active transition above.
+  // A manual call can allocate a second auxiliary OVROverlay, leaking the
+  // first when OnDisable only cleans up the most recently tracked overlay.
   ApplyPassthroughVisualStyle();
   passthroughLayer->SyncToOverlay();
   passthroughLayer->LateUpdate();
@@ -1434,7 +1472,7 @@ void ForcePassthroughLayerLifecycleOnce() {
   if (overlay) {
     overlay->set_enabled(true);
     overlay->__cordl_internal_set_hidden(false);
-    overlay->OnEnable();
+    // Do not call overlay->OnEnable() directly: Unity owns this lifecycle.
   }
 
 }
@@ -1516,9 +1554,11 @@ bool EnsurePassthroughLayer() {
   passthroughLayer = layer;
   ApplyPassthroughVisualStyle();
 
+  AuditPassthroughOverlays("before-initial-activation");
   gameObject->SetActive(true);
   ForcePassthroughLayerLifecycleOnce();
   SetPassthroughVisible(true);
+  AuditPassthroughOverlays("after-initial-activation");
   TryCreateOverlayLayerDirectly("EnsurePassthroughLayer");
   AndroidInfo("Created OVR passthrough underlay.");
   PaperLogger.info("Created OVR passthrough underlay.");
@@ -1593,6 +1633,7 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  AuditPassthroughOverlays("before-level-start");
   // Capture while the menu still exists, before disabling or unloading it.
   CacheGameplayMenuFeet();
   // The source belongs to the outgoing menu. Never dereference these scene
@@ -1641,6 +1682,7 @@ void EnterLevel(char const* source) {
   directOverlayCreateAttemptsRemaining = 24;
   directOverlaySubmitFrameIndex = 0;
   ApplyEffectIfNeeded();
+  AuditPassthroughOverlays("after-level-start");
   __android_log_print(ANDROID_LOG_INFO, "Transparency",
                       "LIFECYCLE EnterLevel complete source=%s session=%d", source, gameplaySessionId);
 }
@@ -1673,7 +1715,9 @@ void EnsureMenuTicker() {
 void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false) {
   // Tear down only after gameplay actually ends, not at the song-finish event.
   if (!inLevel) return;
+  AuditPassthroughOverlays("before-level-exit");
   DisableEffect(gameplaySceneAlreadyUnloaded);
+  AuditPassthroughOverlays("after-level-exit");
   inLevel = false;
   inMainMenu = false;
   songFinishPending = false;
@@ -2324,6 +2368,7 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
                         "LIFECYCLE environment setup in session=%d: refresh cleanup; oldSceneObjects=%zu oldHud=%zu oldCameras=%zu",
                         gameplaySessionId, hiddenSceneObjects.size(),
                         modifiedHudTransforms.size(), changedCameras.size());
+    AuditPassthroughOverlays("before-environment-refresh");
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
     changedCameras.clear();
@@ -2335,6 +2380,7 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     environmentCleanupDelayFrames = 3;
     sceneRefreshPasses = 0;
     ApplyEffectIfNeeded();
+    AuditPassthroughOverlays("after-environment-refresh");
   }
 }
 
