@@ -1555,7 +1555,7 @@ void CacheGameplayMenuFeet() {
     while (!stack.empty()) {
       auto node = stack.back();
       stack.pop_back();
-      if (node != copyTransform) {
+      if (node != static_cast<::UnityEngine::Transform*>(copyTransform)) {
         const auto lower = ToLower(ObjectName(node));
         if (lower.find("version") != std::string::npos ||
             lower.find("buildnumber") != std::string::npos) {
