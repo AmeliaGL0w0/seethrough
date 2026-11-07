@@ -176,6 +176,16 @@ void SetOverride(bool enabled) {
   Notify();
 }
 
+bool AllowsPassthroughForLaunchedBeatmap(GlobalNamespace::BeatmapKey const& key,
+                                         bool isCustom) {
+  if (!isCustom) return true;
+  const auto identity = Identity(key);
+  const bool matches = selected.valid && Same(identity, selected.key) &&
+                       selected.custom == isCustom;
+  const auto classification = matches ? selected.classification : Classification::Unknown;
+  return Allowed(classification, PlaylistWhitelist::ContainsLevelId(identity.levelId));
+}
+
 void BeginGameplay(GlobalNamespace::BeatmapKey const& key, bool isCustom,
                    bool gameplayEnabled) {
   auto identity = Identity(key);
