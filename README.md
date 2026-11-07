@@ -30,6 +30,10 @@ both:
 
 todo: add mbf screenshot with the toggle and remove above xml
 
+## Maintainer handoff
+
+For the complete history from the original **Transparency 0.1.0** through **SeeThrough 1.0.0**, architecture, regression lessons, build guidance and next-version porting checklist, see [the maintainer handoff](docs/MAINTAINER_HANDOFF_1.0.0.md).
+
 ## Building
 
 Build with `.github/workflows/build.yml`, which packages `SeeThrough.qmod`
