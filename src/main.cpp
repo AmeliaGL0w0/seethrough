@@ -1508,7 +1508,9 @@ void DumpMenuGeometryOnce() {
 // MenuEnvironmentCore or other menu decoration branches. A dormant persistent
 // clone keeps its original mesh/materials even when the menu scene unloads.
 void CacheGameplayMenuFeet() {
-  if (gameplayMenuFeetCopy || menuFeetSearchBudget <= 0) return;
+  // Reacquire the ORIGINAL on each newly loaded menu scene. The persistent
+  // gameplay clone survives scene loads, but its source does not.
+  if (menuFeetSourceTransform || menuFeetSearchBudget <= 0) return;
   auto source = ::UnityEngine::GameObject::Find(::StringW("MenuFeet"));
   if (!source) {
     // Inactive parents can hide the source from GameObject.Find. This fallback
@@ -1530,6 +1532,7 @@ void CacheGameplayMenuFeet() {
     return;
   }
   menuFeetSourceTransform = source->get_transform();
+  if (gameplayMenuFeetCopy) return; // already have an isolated persistent clone
   // Clone the whole subtree first; then strip version-related descendants ONLY
   // from the in-game copy. The original and its labels stay untouched.
   auto copy = ::UnityEngine::Object::Instantiate<::UnityEngine::GameObject*>(
@@ -2632,7 +2635,7 @@ void SeeThroughRuntime::MenuTicker::Update() {
   // needed to identify nonstandard gameplay starts and restore state.
   if (++menuTickerFrames % 12 == 0) {
     const bool menuLoaded = IsActualMenuSceneLoaded();
-    if (menuLoaded && !gameplayMenuFeetCopy) CacheGameplayMenuFeet();
+    if (menuLoaded && !menuFeetSourceTransform) CacheGameplayMenuFeet();
     if (menuLoaded != menuSceneLoadedLastReported) {
       menuSceneLoadedLastReported = menuLoaded;
       __android_log_print(ANDROID_LOG_INFO, "Transparency",
