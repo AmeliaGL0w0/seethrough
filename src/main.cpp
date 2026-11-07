@@ -29,6 +29,9 @@
 #include "GlobalNamespace/OVRPlugin.hpp"
 #include "GlobalNamespace/OVRPose.hpp"
 #include "GlobalNamespace/StandardLevelGameplayManager.hpp"
+#include "GlobalNamespace/ResultsViewController.hpp"
+#include "GlobalNamespace/LevelCompletionResults.hpp"
+#include "GlobalNamespace/LevelCompletionResultsBase.hpp"
 #include "GlobalNamespace/TutorialController.hpp"
 #include "GlobalNamespace/TrackLaneRing.hpp"
 #include "GlobalNamespace/TubeBloomPrePassLightWithId.hpp"
@@ -196,6 +199,13 @@ std::chrono::steady_clock::time_point outlineDamageFlashStartedAt{};
 std::chrono::steady_clock::time_point outlineCriticalPulseStartedAt{};
 std::chrono::steady_clock::time_point outlineRecoveryFadeStartedAt{};
 std::chrono::steady_clock::time_point outlineDeathRampStartedAt{};
+// ResultsViewController is a menu scene: gameplay state has been destroyed
+// when the failed-results panel becomes active.
+bool failureResultsPending = false;
+bool failureResultsHoldActive = false;
+bool failureResultsFadeActive = false;
+std::chrono::steady_clock::time_point failureResultsFadeStartedAt{};
+constexpr float kFailureResultsFadeSeconds = 0.40f;
 int outlineDynamicStyleLogBudget = 8;
 int outlineHealthEventLogBudget = 18;
 
@@ -331,7 +341,8 @@ int alternativeGameplayCleanupAttempts = 0;
 
 bool EffectShouldRun() {
   return (inLevel && gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough()) ||
-         (!inLevel && inMainMenu && menuPassthroughEnabled);
+         (!inLevel && ((inMainMenu && menuPassthroughEnabled) ||
+                       failureResultsHoldActive || failureResultsFadeActive));
 }
 
 // This is published only by SeeThrough's Unity lifecycle thread. It is safe
@@ -425,14 +436,30 @@ bool ApplyPassthroughVisualStyle() {
   SeeThroughColor::Apply(passthroughLayer);
   EnforceExclusiveOutlineConfig("ApplyPassthroughVisualStyle");
   const auto now = std::chrono::steady_clock::now();
-  const float dynamicRed =
+  const float gameplayRed =
       (outlineHealthFlashEnabled && inLevel) ? EvaluateHealthOutlineRed(now) : 0.0f;
+  float resultsRed = 0.0f;
+  if (outlineHealthFlashEnabled && !inLevel) {
+    if (failureResultsHoldActive) {
+      resultsRed = 1.0f;
+    } else if (failureResultsFadeActive) {
+      const double elapsed = std::chrono::duration<double>(
+          now - failureResultsFadeStartedAt).count();
+      if (elapsed < kFailureResultsFadeSeconds) {
+        resultsRed = std::clamp(1.0f -
+            static_cast<float>(elapsed / kFailureResultsFadeSeconds), 0.0f, 1.0f);
+      } else {
+        failureResultsFadeActive = false;
+      }
+    }
+  }
+  const float dynamicRed = inLevel ? gameplayRed : resultsRed;
   const bool dynamicOutlineActive = dynamicRed > 0.0001f ||
-      (outlineHealthFlashEnabled && inLevel &&
-       (outlineCriticalPulseActive || outlineDeathRampActive ||
-        outlineDeathHoldActive));
+      (outlineHealthFlashEnabled &&
+       ((inLevel && (outlineCriticalPulseActive || outlineDeathRampActive ||
+                     outlineDeathHoldActive)) || failureResultsHoldActive));
 
-  // Exclusive modes: use either the user's static RGB or the health red.
+  // Exclusive modes: the user's static RGB never mixes with health red.
   const bool effectiveEnabled = outlineEffectEnabled || dynamicOutlineActive;
   const float desiredRed = outlineEffectEnabled ? outlineRed : dynamicRed;
   const float desiredGreen = outlineEffectEnabled ? outlineGreen : 0.0f;
@@ -1471,8 +1498,11 @@ void DumpMenuGeometryOnce() {
 }
 
 void ApplyMenuDecorationsCleanup() {
-  // Cleanup is strictly opt-in, never triggered by gameplay passthrough alone.
-  if (inLevel || !inMainMenu || !menuPassthroughEnabled) return;
+  // A failed-results override explicitly requests passthrough for this panel.
+  // Only clean previously tested menu paths while it is visible/fading.
+  if (inLevel || !inMainMenu ||
+      !(menuPassthroughEnabled || failureResultsHoldActive ||
+        failureResultsFadeActive)) return;
   DumpMenuGeometryOnce();
   const auto transforms = ::UnityEngine::Object::FindObjectsOfType<::UnityEngine::Transform*>(true);
   int disabled = 0;
@@ -1833,6 +1863,10 @@ void EnterLevel(char const* source) {
     return;
   }
   ++gameplaySessionId;
+  // Never carry a failed results panel (or its fade) into another level.
+  failureResultsPending = false;
+  failureResultsHoldActive = false;
+  failureResultsFadeActive = false;
   tutorialCleanupLogBudget = 4;
   tutorialDiagnosticBudget = 8;
   if (gridEnvironmentName == "TutorialEnvironment")
@@ -1982,7 +2016,7 @@ void EnterMenu() {
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
   }
-  if (menuPassthroughEnabled) ApplyEffectIfNeeded();
+  if (EffectShouldRun()) ApplyEffectIfNeeded();
 }
 
 // Recovery shared by menu ticker and settings callbacks. Campaign (or other
@@ -2338,6 +2372,17 @@ void SeeThroughRuntime::CustomizationFlowCoordinator::BackButtonWasPressed(
 
 void SeeThroughRuntime::MenuTicker::Update() {
   FreezeGuard::Pulse();
+  // Continue the post-failure fade after the ResultsViewController disappears.
+  // If menu passthrough is normally OFF, keep the underlay until the 0.4s
+  // fade finishes, then restore the previous opaque menu/camera state.
+  if (failureResultsFadeActive && !inLevel && passthroughLayer) {
+    if (ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+    if (!failureResultsFadeActive && !menuPassthroughEnabled) {
+      DisableEffect();
+      return;
+    }
+  }
   // Animate only while active: no hierarchy scans, and no overlay sync when
   // the red style hasn't changed. Works even for alternative game managers.
   if ((outlineDamageFlashActive || outlineCriticalPulseActive ||
@@ -2464,13 +2509,14 @@ void SeeThroughRuntime::MenuTicker::Update() {
     }
 
     if (menuLoaded && !inMainMenu) EnterMenu();
-    else if (!menuLoaded && inMainMenu) {
+    else if (!menuLoaded && inMainMenu &&
+             !failureResultsHoldActive && !failureResultsFadeActive) {
       DisableEffect();
       inMainMenu = false;
     }
   }
 
-  if (!menuPassthroughEnabled || !EffectShouldRun() || !passthroughLayer) return;
+  if (!EffectShouldRun() || !passthroughLayer) return;
   auto overlay = GetPassthroughOverlay();
   if (overlay && overlay->get_layerId() != 0) {
     SubmitOverlayLayerDirectly("MenuTicker");
@@ -2522,6 +2568,54 @@ MAKE_HOOK_MATCH(OVROverlay_SubmitLayer, &::GlobalNamespace::OVROverlay::SubmitLa
 
 // Use actual menu activation; do not assume a scene name or rely on unknown
 // menu environment object hierarchies from EnvInfo.
+// This is the real Beat Saber post-level results panel; regular cleared
+// results and auto-retry transitions must not inherit a failed red outline.
+MAKE_HOOK_MATCH(ResultsViewController_DidActivate,
+                &::GlobalNamespace::ResultsViewController::DidActivate, void,
+                ::GlobalNamespace::ResultsViewController* self,
+                bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
+  ResultsViewController_DidActivate(self, firstActivation, addedToHierarchy,
+                                    screenSystemEnabling);
+  auto* results = self ? self->__cordl_internal_get__levelCompletionResults() : nullptr;
+  const int endState = results ?
+      static_cast<int>(results->__cordl_internal_get_levelEndStateType().value__) : -1;
+  const bool validFailedResults = endState == 2; // LevelEndStateType::Failed
+  if (!failureResultsPending || !validFailedResults ||
+      !outlineHealthFlashEnabled || inLevel) {
+    if (results && endState != 2) failureResultsPending = false;
+    return;
+  }
+  failureResultsPending = false;
+  failureResultsHoldActive = true;
+  failureResultsFadeActive = false;
+  __android_log_print(ANDROID_LOG_INFO, "Transparency",
+      "OUTLINE_RESULTS failed panel active; holding full red");
+  // The menu setting can be OFF. Enable SeeThrough just for the failed
+  // results view, respecting the player's original setting on departure.
+  EnterMenu();
+  if (EffectShouldRun()) {
+    ApplyEffectIfNeeded();
+    if (passthroughLayer && ApplyPassthroughVisualStyle())
+      passthroughLayer->SyncToOverlay();
+  }
+}
+
+MAKE_HOOK_MATCH(ResultsViewController_DidDeactivate,
+                &::GlobalNamespace::ResultsViewController::DidDeactivate, void,
+                ::GlobalNamespace::ResultsViewController* self,
+                bool removedFromHierarchy, bool screenSystemDisabling) {
+  if (failureResultsHoldActive) {
+    failureResultsHoldActive = false;
+    failureResultsFadeActive = true;
+    failureResultsFadeStartedAt = std::chrono::steady_clock::now();
+    __android_log_print(ANDROID_LOG_INFO, "Transparency",
+        "OUTLINE_RESULTS panel closed; fading full red to zero in %.2fs",
+        kFailureResultsFadeSeconds);
+  }
+  ResultsViewController_DidDeactivate(self, removedFromHierarchy,
+                                      screenSystemDisabling);
+}
+
 MAKE_HOOK_MATCH(MainMenuViewController_DidActivate, &::GlobalNamespace::MainMenuViewController::DidActivate, void,
                 ::GlobalNamespace::MainMenuViewController* self, bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
   MainMenuViewController_DidActivate(self, firstActivation, addedToHierarchy, screenSystemEnabling);
@@ -2702,6 +2796,9 @@ MAKE_HOOK_MATCH(GameEnergyCounter_ProcessEnergyChange,
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
         "OUTLINE_HEALTH death energy=%.3f rampFrom=%.3f duration=%.2f",
         after, outlineDeathRampFrom, kOutlineDeathRampDuration);
+    // Preserve just the intent until we know the game really shows a failed
+    // ResultsViewController. This survives ExitLevel's normal cleanup.
+    failureResultsPending = true;
   }
   if (outlineDeathRampActive || outlineDeathHoldActive) {
     if (passthroughLayer && ApplyPassthroughVisualStyle())
@@ -2864,6 +2961,8 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   PaperLogger.info("Installing hooks...");
 
   INSTALL_HOOK(PaperLogger, MainMenuViewController_DidActivate);
+  INSTALL_HOOK(PaperLogger, ResultsViewController_DidActivate);
+  INSTALL_HOOK(PaperLogger, ResultsViewController_DidDeactivate);
   INSTALL_HOOK(PaperLogger, GameplayCoreInstaller_InstallBindings);
   INSTALL_HOOK(PaperLogger, EnvironmentSceneSetup_InstallBindings);
   INSTALL_HOOK(PaperLogger, GridCube_Renderer_set_enabled);
