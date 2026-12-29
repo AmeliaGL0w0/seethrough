@@ -1,9 +1,9 @@
 #include "map_policy.hpp"
 #include "playlist_whitelist.hpp"
 
-#include "songcore/shared/SongCore.hpp"
-#include "metacore-bs/shared/game.hpp"
-#include "beatsaber-hook/shared/api.hpp"
+#include "songcore/SongCore.hpp"
+#include "metacore-bs/game.hpp"
+#include "beatsaber-hook/api.hpp"
 
 #include <android/log.h>
 #include <algorithm>

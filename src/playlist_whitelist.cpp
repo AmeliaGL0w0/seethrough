@@ -4,8 +4,9 @@
 #include "UnityEngine/Networking/UnityWebRequest.hpp"
 #include "UnityEngine/Networking/DownloadHandler.hpp"
 #include "System/Action_1.hpp"
-#include "custom-types/shared/delegate.hpp"
-#include "beatsaber-hook/shared/rapidjson/include/rapidjson/document.h"
+#include "custom-types/delegate.hpp"
+#include "UnityEngine/Networking/UnityWebRequestAsyncOperation.hpp"
+#include "beatsaber-hook/rapidjson/include/rapidjson/document.h"
 
 #include <android/log.h>
 #include <algorithm>
@@ -85,6 +86,42 @@ void ParsePlaylist(std::string const& json) {
                       whitelistedHashes.size(), skipped);
   Notify();
 }
+
+void ReadResponse(UnityEngine::Networking::UnityWebRequest* request) {
+  using Request = UnityEngine::Networking::UnityWebRequest;
+  if (request->get_result() != Request::Result::Success ||
+      request->get_responseCode() != 200) {
+    __android_log_print(ANDROID_LOG_WARN, "Transparency",
+        "MAP_WHITELIST HTTP/result failure code=%lld result=%d",
+        static_cast<long long>(request->get_responseCode()),
+        static_cast<int>(request->get_result()));
+    Unavailable("HTTP / connection error");
+    return;
+  }
+  auto* handler = request->get_downloadHandler();
+  if (!handler) {
+    Unavailable("missing download handler");
+    return;
+  }
+  ParsePlaylist(static_cast<std::string>(handler->get_text()));
+}
+
+// Unity owns the operation and its request until this completion callback.
+// Resolve the request from the event argument so no managed pointer escapes.
+void OnPlaylistDownloaded(UnityEngine::AsyncOperation* operation) {
+  using Download = UnityEngine::Networking::UnityWebRequestAsyncOperation;
+  auto* request = static_cast<Download*>(operation)->get_webRequest();
+  if (!request) {
+    Unavailable("missing completed request");
+    return;
+  }
+  try {
+    ReadResponse(request);
+  } catch (...) {
+    Unavailable("response handling exception");
+  }
+  request->Dispose();
+}
 } // namespace
 
 namespace PlaylistWhitelist {
@@ -102,33 +139,13 @@ void StartOnce(void (*onChanged)()) {
     request->set_timeout(15);
     auto* operation = request->SendWebRequest();
     if (!operation) {
+      request->Dispose();
       Unavailable("request start failed");
       return;
     }
     using Action = System::Action_1<UnityEngine::AsyncOperation*>;
     operation->add_completed(custom_types::MakeDelegate<Action*>(
-        std::function<void(UnityEngine::AsyncOperation*)>([request](UnityEngine::AsyncOperation*) {
-          try {
-            using Request = UnityEngine::Networking::UnityWebRequest;
-            if (request->get_result() != Request::Result::Success ||
-                request->get_responseCode() != 200) {
-              __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                  "MAP_WHITELIST HTTP/result failure code=%lld result=%d",
-                  static_cast<long long>(request->get_responseCode()),
-                  static_cast<int>(request->get_result()));
-              Unavailable("HTTP / connection error");
-              return;
-            }
-            auto* handler = request->get_downloadHandler();
-            if (!handler) {
-              Unavailable("missing download handler");
-              return;
-            }
-            ParsePlaylist(static_cast<std::string>(handler->get_text()));
-          } catch (...) {
-            Unavailable("response handling exception");
-          }
-        })));
+        std::function<void(UnityEngine::AsyncOperation*)>(OnPlaylistDownloaded)));
     __android_log_print(ANDROID_LOG_INFO, "Transparency",
                         "MAP_WHITELIST startup fetch requested (one HTTPS request)");
   } catch (...) {

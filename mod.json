@@ -4,51 +4,73 @@
   "name": "SeeThrough",
   "id": "transparency",
   "modloader": "Scotland2",
-  "author": "LazyCoder744",
-  "version": "1.0.0",
+  "author": "LazyCoder744, AmeliaGL0w0",
+  "version": "1.0.1",
   "packageId": "com.beatgames.beatsaber",
-  "packageVersion": "1.45.3_30054",
+  "packageVersion": "1.47.0_38915",
   "description": "Passthrough environments for Beat Saber gameplay and menus. Based on Transparency by LazyCoder744.",
   "dependencies": [
     {
-      "version": "^9.3.0",
-      "id": "beatsaber-hook",
-      "downloadIfMissing": "https://github.com/QuestPackageManager/beatsaber-hook/releases/download/v9.3.0/beatsaber-hook.qmod"
-    },
-    {
-      "version": "^4.8.0",
-      "id": "paper2_scotland2",
-      "downloadIfMissing": "https://github.com/Fernthedev/paperlog/releases/download/v4.8.0/paper2_scotland2.qmod"
-    },
-    {
-      "version": "^0.6.5",
+      "version": "^0.7.1",
       "id": "bsml",
-      "downloadIfMissing": "https://github.com/bsq-ports/Quest-BSML/releases/download/v0.6.5/BSML.qmod"
+      "required": true
     },
     {
-      "version": "^0.21.2",
+      "version": "^2.0.8",
+      "id": "metacore",
+      "required": true
+    },
+    {
+      "version": "^1.1.2",
+      "id": "metacore-bs",
+      "required": true
+    },
+    {
+      "version": "^1.4.1",
+      "id": "songcore",
+      "required": true
+    },
+    {
+      "version": "^0.27.1",
+      "id": "reflectcpp",
+      "downloadIfMissing": "https://github.com/kodenamekrak/reflectcpp-qpm/releases/download/v0.27.1/reflectcpp.qmod",
+      "required": true
+    },
+    {
+      "version": "^10.1.0",
+      "id": "beatsaber-hook",
+      "downloadIfMissing": "https://github.com/QuestPackageManager/beatsaber-hook/releases/download/v10.1.0/beatsaber-hook.qmod",
+      "required": true
+    },
+    {
+      "version": "^1.1.1",
       "id": "custom-types",
-      "downloadIfMissing": "https://github.com/QuestPackageManager/Il2CppQuestTypePatching/releases/download/v0.21.2/CustomTypes.qmod"
+      "downloadIfMissing": "https://github.com/QuestPackageManager/Il2CppQuestTypePatching/releases/download/v1.1.1/CustomTypes.qmod",
+      "required": true
+    },
+    {
+      "version": "^1.3.4",
+      "id": "flamingo",
+      "downloadIfMissing": "https://github.com/QuestPackageManager/Flamingo/releases/download/v1.3.4/flamingo.qmod",
+      "required": true
+    },
+    {
+      "version": "^4.9.0",
+      "id": "paper2_scotland2",
+      "downloadIfMissing": "https://github.com/Fernthedev/paperlog/releases/download/v4.9.0/paper2_scotland2.qmod",
+      "required": true
     },
     {
       "version": "^10.0.0",
       "id": "tinyxml2",
-      "downloadIfMissing": "https://github.com/MillzyDev/NDK-tinyxml2/releases/download/v10.0.0/tinyxml2.qmod"
+      "downloadIfMissing": "https://github.com/bsq-ports/tinyxml2-qpm/releases/download/v10.0.0/tinyxml2.qmod",
+      "required": true
     },
     {
-      "id": "songcore",
-      "version": "^1.3.5",
-      "downloadIfMissing": "https://github.com/raineaeternal/Quest-SongCore/releases/download/v1.3.5/SongCore.qmod"
-    },
-    {
-      "id": "metacore-bs",
-      "version": "^1.0.2",
-      "downloadIfMissing": "https://github.com/Metalit/MetaCoreBS/releases/download/v1.0.2/MetaCoreBS.qmod"
-    },
-    {
-      "id": "metacore",
-      "version": "^2.0.6",
-      "downloadIfMissing": "https://github.com/Metalit/MetaCore/releases/download/v2.0.6/MetaCore.qmod"
+      "version": "^0.2.3",
+      "id": "graphicstweaks",
+      "downloadIfMissing": "https://github.com/FrozenAlex/GraphicsTweaks/releases/download/v0.2.3/GraphicsTweaks.qmod",
+      "required": true
     }
   ],
   "modFiles": [

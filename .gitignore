@@ -10,3 +10,8 @@
 
 # Machine-specific toolchain settings
 /ndkpath.txt
+
+/qpm.settings.json
+/toolchain.json
+/SeeThrough.qmod
+*.qpkg

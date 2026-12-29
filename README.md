@@ -5,7 +5,17 @@ This project is basically **100%** generated with AI, both the initial mod and t
 # SeeThrough
 
 SeeThrough brings real-world passthrough into native Quest Beat Saber
-(**1.45.3_30054**), based on the original Transparency mod by LazyCoder744.
+(**1.47.0_38915**), based on the original Transparency mod by LazyCoder744.
+
+**SeeThrough 1.0.1 requires GraphicsTweaks 0.2.3** (QMOD ID
+`graphicstweaks`, range `^0.2.3`). Install the matching local
+`GraphicsTweaks.qmod` before `SeeThrough.qmod` while the new GT release
+is unpublished. This mod keeps the `transparency` ID and settings.
+
+SeeThrough controls the passthrough layer. GraphicsTweaks adjusts alpha
+for the visible layer with bloom on or off, including when restored bloom
+shaders are enabled. Gameplay passthrough defaults to on and menu
+passthrough defaults to off.
 
 ## Features
 
@@ -17,22 +27,22 @@ SeeThrough brings real-world passthrough into native Quest Beat Saber
   outlines. A miss/energy loss flashes red, low energy pulses red, and zero
   energy ramps red to maximum. Failed menu screen outlines hold red and fade
   away on leaving the results view.
-- Safe map policy: maps requiring Chroma, Noodle or Vivify are protected by
-  default; an explicitly named override is available, but it disables score
-  submission if you turn it on (exception: 100 lane maps from [this](https://beatsaver.com/playlists/1001998) playlist)
-- **No boundary when passthrough is enabled**
+- Passthrough defaults to off for difficulties requiring Chroma, Noodle
+  Extensions or Vivify, suggesting Chroma, or missing verified metadata.
+  Overriding a required mod disables score submission for that play.
+  The [100 lane playlist](https://beatsaver.com/playlists/1001998) provides
+  exceptions by exact map hash.
 
 ## Quest manifest requirements
 
-For boundary disabling/enabling, the repatched Beat Saber APK must include
-both:
+SeeThrough requests that Quest hide the boundary while passthrough is
+active. The request depends on support from the headset and both of the
+following entries in the repatched Beat Saber APK.
 
 ```xml
 <uses-feature android:name="com.oculus.feature.CONTEXTUAL_BOUNDARYLESS_APP" />
 <uses-permission android:name="com.oculus.permission.BOUNDARY_VISIBILITY" />
 ```
-
-todo: add mbf screenshot with the toggle and remove above xml
 
 ## Maintainer handoff
 
@@ -40,9 +50,22 @@ For the complete history from the original **Transparency 0.1.0** through **SeeT
 
 ## Building
 
-Build with `.github/workflows/build.yml`, which packages `SeeThrough.qmod`
-and publishes stripped/debug native libraries. Local builds require the
-QPM CLI, Android NDK from `qpm.json`, and restored Quest dependencies.
+Use QPM2, Ninja and Android NDK 30. To build against a local checkout,
+build GraphicsTweaks first and export its matching QPKG. Run the following
+from the SeeThrough repository with the other 1.47 dependencies available.
+
+```sh
+qpm2 install --path ../GraphicsTweaks-Passthrough/graphicstweaks.qpkg
+qpm2 restore --update
+qpm2 ndk resolve
+qpm2 s qmod
+python3 tests/verify_package.py ../GraphicsTweaks-Passthrough/GraphicsTweaks.qmod
+```
+
+The package test checks the native link, the callback and the required
+QMOD dependencies. Passing the GT QMOD also compares its library with
+the one used to link SeeThrough. Clean CI builds require the matching
+GraphicsTweaks QPKG to be available from the registry.
 
 ## Credits
 

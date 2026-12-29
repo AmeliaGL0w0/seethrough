@@ -4,13 +4,13 @@
 #include "playlist_whitelist.hpp"
 #include "color_lut.hpp"
 
-#include "bsml/shared/BSML.hpp"
-#include "bsml/shared/BSML-Lite/Creation/Layout.hpp"
-#include "bsml/shared/BSML-Lite/Creation/Settings.hpp"
-#include "bsml/shared/Helpers/creation.hpp"
-#include "bsml/shared/BSML/Components/Settings/ToggleSetting.hpp"
-#include "custom-types/shared/macros.hpp"
-#include "custom-types/shared/register.hpp"
+#include "bsml/BSML.hpp"
+#include "bsml/BSML-Lite/Creation/Layout.hpp"
+#include "bsml/BSML-Lite/Creation/Settings.hpp"
+#include "bsml/Helpers/creation.hpp"
+#include "bsml/BSML/Components/Settings/ToggleSetting.hpp"
+#include "custom-types/macros.hpp"
+#include "custom-types/register.hpp"
 #include "UnityEngine/MonoBehaviour.hpp"
 #include "HMUI/FlowCoordinator.hpp"
 #include "HMUI/ViewController.hpp"
@@ -19,8 +19,8 @@
 #include "GlobalNamespace/GameplayCoreInstaller.hpp"
 #include "GlobalNamespace/GameEnergyCounter.hpp"
 #include "GlobalNamespace/GameplayCoreSceneSetupData.hpp"
-#include "songcore/shared/SongLoader/CustomBeatmapLevel.hpp"
-#include "bsml/shared/BSML-Lite/Creation/Misc.hpp"
+#include "songcore/SongLoader/CustomBeatmapLevel.hpp"
+#include "bsml/BSML-Lite/Creation/Misc.hpp"
 #include "GlobalNamespace/MainMenuViewController.hpp"
 #include "GlobalNamespace/OVRCameraRig.hpp"
 #include "GlobalNamespace/OVRManager.hpp"
@@ -38,7 +38,7 @@
 #include "GlobalNamespace/TubeBloomPrePassLight.hpp"
 #include "GlobalNamespace/BeatmapCharacteristic.hpp"
 #include "GlobalNamespace/BeatLine.hpp"
-#include "scotland2/shared/modloader.h"
+#include "scotland2/loader.hpp"
 #include "UnityEngine/Camera.hpp"
 #include "UnityEngine/CanvasGroup.hpp"
 #include "UnityEngine/CameraClearFlags.hpp"
@@ -56,7 +56,9 @@
 
 #include <android/log.h>
 #include <atomic>
-#include <dlfcn.h>
+#include "graphicstweaks/Passthrough.hpp"
+#include "beatsaber-hook/gc-alloc.hpp"
+#include "beatsaber-hook/safeptr.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -109,7 +111,7 @@ constexpr float kDefaultPassthroughBrightness = 0.0f;
 constexpr float kDefaultPassthroughContrast = 0.0f;
 
 struct CameraState {
-  ::UnityW<::UnityEngine::Camera> camera;
+  safe_ptr<::UnityEngine::Camera*> camera;
   ::UnityEngine::CameraClearFlags clearFlags;
   ::UnityEngine::Color backgroundColor;
 };
@@ -128,7 +130,7 @@ bool gridEnvironmentActive = false;
 std::string gridEnvironmentName;
 int gridCubeScanBudget = 0;
 struct GridCubeRendererState {
-  ::UnityW<::UnityEngine::Renderer> renderer;
+  safe_ptr<::UnityEngine::Renderer*> renderer;
   bool originallyEnabled;
 };
 std::vector<GridCubeRendererState> gridCubeRenderers;
@@ -214,12 +216,12 @@ void EnforceExclusiveOutlineConfig(char const* context) {
 // BSML's scrollable settings container lays out direct children correctly.
  // Nested VerticalLayoutGroups did not reserve height and made all sliders overlap.
  // Keep the individual slider GameObjects as direct rows; only toggle their visibility.
-std::array<::UnityW<::UnityEngine::GameObject>, 3> rgbModeRows{};
-std::array<::UnityW<::UnityEngine::GameObject>, 3> hslModeRows{};
-std::array<::UnityW<::UnityEngine::GameObject>, 3> hsvModeRows{};
-std::array<::UnityW<::UnityEngine::GameObject>, 3> outlineColorRows{};
-::UnityW<::UnityEngine::CanvasGroup> outlineToggleGroup;
-::UnityW<::UnityEngine::CanvasGroup> outlineHealthToggleGroup;
+std::array<safe_ptr<::UnityEngine::GameObject*>, 3> rgbModeRows{};
+std::array<safe_ptr<::UnityEngine::GameObject*>, 3> hslModeRows{};
+std::array<safe_ptr<::UnityEngine::GameObject*>, 3> hsvModeRows{};
+std::array<safe_ptr<::UnityEngine::GameObject*>, 3> outlineColorRows{};
+safe_ptr<::UnityEngine::CanvasGroup*> outlineToggleGroup;
+safe_ptr<::UnityEngine::CanvasGroup*> outlineHealthToggleGroup;
 
 void RefreshOutlineRows() {
   // The outline RGB settings are separate from the main passthrough RGB mode.
@@ -254,29 +256,29 @@ void RefreshModeGroups() {
   showRows(hsvModeRows, colorSettings.mode == SeeThroughColor::Mode::HSV);
 }
 
-::UnityW<::GlobalNamespace::OVRPassthroughLayer> passthroughLayer;
+safe_ptr<::GlobalNamespace::OVRPassthroughLayer*> passthroughLayer;
 std::vector<CameraState> changedCameras;
 
 // Exclusive environment hiding strategy: deactivate decorative children of the
 // actual Environment root. Do not globally disable Renderer components.
 // Never destroy Unity objects: scene installers may retain references to them.
-std::vector<::UnityW<::UnityEngine::GameObject>> hiddenSceneObjects;
+std::vector<safe_ptr<::UnityEngine::GameObject*>> hiddenSceneObjects;
 // Separate from gameplay environment objects: menu cleanup is explicit,
 // reversible, and targets exact tested menu paths (not global Renderer filters).
-std::vector<::UnityW<::UnityEngine::GameObject>> hiddenMenuObjects;
-::UnityW<::UnityEngine::GameObject> menuTickerObject;
+std::vector<safe_ptr<::UnityEngine::GameObject*>> hiddenMenuObjects;
+safe_ptr<::UnityEngine::GameObject*> menuTickerObject;
 // Only this isolated prefab may cross from the menu to gameplay. The source
 // stays part of the vanilla menu, with its version labels fully preserved.
-::UnityW<::UnityEngine::GameObject> gameplayMenuFeetCopy;
-::UnityW<::UnityEngine::Transform> menuFeetSourceTransform;
-::UnityW<::UnityEngine::Transform> menuFeetOriginalParent;
+safe_ptr<::UnityEngine::GameObject*> gameplayMenuFeetCopy;
+safe_ptr<::UnityEngine::Transform*> menuFeetSourceTransform;
+safe_ptr<::UnityEngine::Transform*> menuFeetOriginalParent;
 bool menuFeetSourceReparented = false;
 int menuFeetSearchBudget = 3;
 int menuTickerFrames = 0;
 int menuOverlayRetryFrames = 0;
 int menuOverlayRetryCycles = 0;
 struct HudTransformState {
-  ::UnityW<::UnityEngine::Transform> transform;
+  safe_ptr<::UnityEngine::Transform*> transform;
   ::UnityEngine::Vector3 originalPosition;
 };
 std::vector<HudTransformState> modifiedHudTransforms;
@@ -328,22 +330,14 @@ bool EffectShouldRun() {
 // for GraphicsTweaks' GLES thread to read, without touching Unity objects.
 std::atomic<int> publishedPassthroughForScene{0};
 
-// Optional optimization integration: GT isn't required for SeeThrough.
-// Notify it when the actual visible-layer state changes so it can refresh
-// its depth-texture policy on this same Unity thread.
+// Notify GraphicsTweaks only when the visible layer or map policy changes.
 void PublishPassthroughForScene(bool enabled) {
   const int value = enabled ? 1 : 0;
   const int previous = publishedPassthroughForScene.exchange(
       value, std::memory_order_acq_rel);
   if (previous == value) return;
 
-  void* gt = dlopen("libgraphicstweaks.so", RTLD_NOW | RTLD_NOLOAD);
-  if (!gt) return;
-  using NotifyFn = void (*)(int);
-  auto notify = reinterpret_cast<NotifyFn>(
-      dlsym(gt, "GraphicsTweaks_OnSeeThroughPassthroughChanged"));
-  if (notify) notify(value);
-  dlclose(gt);
+  GraphicsTweaks::Passthrough::GraphicsTweaks_OnSeeThroughPassthroughChanged(value);
 }
 
 void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
@@ -412,7 +406,7 @@ bool ApplyPassthroughVisualStyle() {
   if (!passthroughLayer) return false;
 
   // The existing RGB/HSL/HSV, brightness and contrast LUT is independent.
-  SeeThroughColor::Apply(passthroughLayer);
+  SeeThroughColor::Apply(passthroughLayer.ptr());
   EnforceExclusiveOutlineConfig("ApplyPassthroughVisualStyle");
   const auto now = std::chrono::steady_clock::now();
   const float gameplayRed =
@@ -736,7 +730,7 @@ void MakeCameraClearsTransparent(bool menuMode = false) {
     }
     auto* rawCamera = static_cast<::UnityEngine::Camera*>(camera);
     if (!IsTrackedCamera(rawCamera)) {
-      changedCameras.push_back({camera, camera->get_clearFlags(), camera->get_backgroundColor()});
+      changedCameras.push_back({rawCamera, camera->get_clearFlags(), camera->get_backgroundColor()});
     }
 
     camera->set_clearFlags(::UnityEngine::CameraClearFlags::SolidColor);
@@ -837,13 +831,13 @@ void HideGameplayTrackLaneRings() {
     auto go = ring->get_gameObject();
     if (!go || !go->get_activeSelf()) continue;
     bool tracked = false;
-    for (auto existing : hiddenSceneObjects) {
-      if (existing && existing.operator->() == static_cast<::UnityEngine::GameObject*>(go)) {
+    for (const auto& existing : hiddenSceneObjects) {
+      if (existing && existing.ptr() == static_cast<::UnityEngine::GameObject*>(go)) {
         tracked = true;
         break;
       }
     }
-    if (!tracked) hiddenSceneObjects.push_back(go);
+    if (!tracked) hiddenSceneObjects.emplace_back(static_cast<::UnityEngine::GameObject*>(go));
     go->SetActive(false);
   }
 }
@@ -942,7 +936,11 @@ void HideGridCubeVisuals() {
 
 void ApplyEnvironmentAndHudLayout() {
   using Transform = ::UnityEngine::Transform;
-  auto transforms = ::UnityEngine::Object::FindObjectsOfType<Transform*>(true);
+  // Keep the managed snapshot alive while native lookup tables borrow its
+  // elements during the hierarchy walk, including calls that allocate strings.
+  safe_ptr<ArrayW<Transform*>> snapshot = ::UnityEngine::Object::FindObjectsOfType<Transform*>(true);
+  if (!snapshot) return;
+  auto transforms = snapshot.ptr();
 
   // One hierarchy snapshot per cleanup. The old implementation searched every
   // Transform for every HUD descendant and again for every environment child.
@@ -1034,7 +1032,7 @@ void ApplyEnvironmentAndHudLayout() {
             parentName == "RightPanel") {
           auto backgroundObject = item->get_gameObject();
           if (backgroundObject && backgroundObject->get_activeSelf()) {
-            hiddenSceneObjects.push_back(backgroundObject);
+            hiddenSceneObjects.emplace_back(static_cast<::UnityEngine::GameObject*>(backgroundObject));
             backgroundObject->SetActive(false);
             ++hiddenHudBackgrounds;
             ++objectsHidden;
@@ -1062,7 +1060,7 @@ void ApplyEnvironmentAndHudLayout() {
       auto gameObject = child->get_gameObject();
       if (!gameObject || !gameObject->get_activeSelf()) continue;
       gameObject->SetActive(false);
-      hiddenSceneObjects.push_back(gameObject);
+      hiddenSceneObjects.emplace_back(static_cast<::UnityEngine::GameObject*>(gameObject));
       ++objectsHidden;
     }
   }
@@ -1092,7 +1090,7 @@ void ApplyEnvironmentAndHudLayout() {
           uiContainingBranches.count(child) != 0) continue;
       auto go = child->get_gameObject();
       if (!go || !go->get_activeSelf()) continue;
-      hiddenSceneObjects.push_back(go);
+      hiddenSceneObjects.emplace_back(static_cast<::UnityEngine::GameObject*>(go));
       go->SetActive(false);
 
     }
@@ -1101,7 +1099,7 @@ void ApplyEnvironmentAndHudLayout() {
         if (nameOf(floorChild) != "Construction") continue;
         auto go = floorChild->get_gameObject();
         if (go && go->get_activeSelf()) {
-          hiddenSceneObjects.push_back(go);
+          hiddenSceneObjects.emplace_back(static_cast<::UnityEngine::GameObject*>(go));
           go->SetActive(false);
         }
       }
@@ -1123,7 +1121,7 @@ void ApplyEnvironmentAndHudLayout() {
 }
 
 void RestoreHiddenSceneObjects() {
-  // Objects may be destroyed when leaving a level. UnityW handles null checks.
+  // Objects may be destroyed when leaving a level. Rooted shells still need a native lifetime check.
   for (auto it = hiddenSceneObjects.rbegin(); it != hiddenSceneObjects.rend(); ++it) {
     if (*it) (*it)->SetActive(true);
   }
@@ -1155,7 +1153,7 @@ bool IsProtectedMenuHierarchy(::UnityEngine::Transform* item) {
 // the PC 1.44.1 hierarchy used to identify the menu decoration paths.
 bool MenuObjectAlreadyHidden(::UnityEngine::GameObject* object) {
   for (auto& tracked : hiddenMenuObjects)
-    if (tracked && tracked.operator->() == object) return true;
+    if (tracked && tracked.ptr() == object) return true;
   return false;
 }
 
@@ -1231,7 +1229,8 @@ void CacheGameplayMenuFeet() {
     copyTransform->set_position(menuFeetSourceTransform->get_position());
     copyTransform->set_rotation(menuFeetSourceTransform->get_rotation());
     copyTransform->set_localScale(menuFeetSourceTransform->get_lossyScale());
-    std::vector<::UnityEngine::Transform*> stack{copyTransform};
+    using Transform = ::UnityEngine::Transform;
+    std::vector<Transform*, i2c::gc_allocator<Transform*>> stack{copyTransform};
     int excluded = 0;
     while (!stack.empty()) {
       auto node = stack.back();
@@ -1314,7 +1313,7 @@ void PreserveOriginalMenuFeet() {
 void RestoreOriginalMenuFeetParent() {
   if (menuFeetSourceReparented && menuFeetSourceTransform &&
       menuFeetOriginalParent) {
-    menuFeetSourceTransform->SetParent(menuFeetOriginalParent, true);
+    menuFeetSourceTransform->SetParent(menuFeetOriginalParent ? menuFeetOriginalParent.ptr() : nullptr, true);
   }
   menuFeetSourceReparented = false;
   menuFeetOriginalParent = nullptr;
@@ -1346,7 +1345,7 @@ void ApplyMenuDecorationsCleanup() {
     if (!go || !go->get_activeSelf() || MenuObjectAlreadyHidden(go)) continue;
     // Original inactive state is preserved by only tracking activeSelf=true.
     // Logo/GlowLines, fireworks, avatar systems, BSML and SiraUtil are untouched.
-    hiddenMenuObjects.push_back(go);
+    hiddenMenuObjects.emplace_back(static_cast<::UnityEngine::GameObject*>(go));
     go->SetActive(false);
     ++disabled;
     __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP disabled path=%s", path.c_str());
@@ -1362,7 +1361,7 @@ void ApplyMenuDecorationsCleanup() {
 // other menu visuals from leaking into vanilla level scenery. All other menu
 // decorations restore immediately. The core is restored on exit or menu return.
 void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
-  std::vector<::UnityW<::UnityEngine::GameObject>> deferred;
+  decltype(hiddenMenuObjects) deferred;
   int restored = 0;
   for (auto it = hiddenMenuObjects.rbegin(); it != hiddenMenuObjects.rend(); ++it) {
     if (!*it) continue; // Scene objects can be destroyed during transitions.
@@ -2298,10 +2297,10 @@ MAKE_HOOK_MATCH(ResultsViewController_DidActivate,
   auto* results = self ? self->__cordl_internal_get__levelCompletionResults() : nullptr;
   const int endState = results ?
       static_cast<int>(results->__cordl_internal_get_levelEndStateType().value__) : -1;
-  const bool validFailedResults = endState == 2; // LevelEndStateType::Failed
+  const bool validFailedResults = endState == ::GlobalNamespace::LevelCompletionResultsBase_LevelEndStateType::Failed.value__;
   if (!failureResultsPending || !validFailedResults ||
       !outlineHealthFlashEnabled || inLevel) {
-    if (results && endState != 2) failureResultsPending = false;
+    if (results && !validFailedResults) failureResultsPending = false;
     return;
   }
   failureResultsPending = false;
@@ -2577,7 +2576,8 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy,
   // reuse it, or EnterMenu turn it off normally.
   const int gameState = self ? self->__cordl_internal_get__gameState().value__ : -1;
   const int endState = self ? self->get_levelEndStateType().value__ : -1;
-  const bool failed = gameState == 5 || endState == 2;
+  const bool failed = gameState == ::GlobalNamespace::StandardLevelGameplayManager_GameState::Failed.value__ ||
+                      endState == ::GlobalNamespace::LevelCompletionResultsBase_LevelEndStateType::Failed.value__;
   const bool holdForPotentialRestart =
       inLevel && failed && EffectShouldRun() && passthroughLayer &&
       !IsActualMenuSceneLoaded();
@@ -2631,6 +2631,10 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   MapPolicy::Initialize(getModConfig().AllowProtectedMaps.GetValue(), nullptr);
   i2c::functions::initialize();
   custom_types::Register::AutoRegister();
+  BSML::Init();
+  // Register before the first scene even if menu passthrough starts disabled.
+  GraphicsTweaks::Passthrough::GraphicsTweaks_OnSeeThroughPassthroughChanged(
+      publishedPassthroughForScene.load(std::memory_order_acquire));
 
   PaperLogger.info("Installing hooks...");
 

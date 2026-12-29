@@ -1,73 +1,49 @@
-cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 3.25)
 
-option(QUEST "Build for quest" ON)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/qpm2.json" QPM_MANIFEST)
+string(JSON COMPILE_ID GET "${QPM_MANIFEST}" id)
+string(JSON MOD_VERSION GET "${QPM_MANIFEST}" version)
 
-# Globals
+if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+    if(NOT DEFINED CMAKE_ANDROID_NDK)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ndkpath.txt")
+            file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/ndkpath.txt" CMAKE_ANDROID_NDK LIMIT_COUNT 1)
+        elseif(DEFINED ENV{ANDROID_NDK_HOME})
+            set(CMAKE_ANDROID_NDK "$ENV{ANDROID_NDK_HOME}")
+        elseif(DEFINED ENV{ANDROID_NDK_LATEST_HOME})
+            set(CMAKE_ANDROID_NDK "$ENV{ANDROID_NDK_LATEST_HOME}")
+        else()
+            message(FATAL_ERROR "Run qpm2 ndk resolve or set ANDROID_NDK_HOME before building")
+        endif()
+    endif()
+    file(TO_CMAKE_PATH "${CMAKE_ANDROID_NDK}" CMAKE_ANDROID_NDK)
+    set(CMAKE_TOOLCHAIN_FILE "${CMAKE_ANDROID_NDK}/build/cmake/android.toolchain.cmake")
+endif()
+set(ANDROID_PLATFORM 29)
+set(ANDROID_ABI arm64-v8a)
+set(ANDROID_STL c++_static)
+set(ANDROID_USE_LEGACY_TOOLCHAIN_FILE OFF)
+
+project(${COMPILE_ID})
+include(cmake/qpm-toolchain.cmake)
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_EXPORT_COMPILE_COMMANDS TRUE)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+option(CMAKE_INTERPROCEDURAL_OPTIMIZATION "Enable link-time optimization" ON)
 
-set(SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src)
-set(INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
+file(GLOB_RECURSE sources CONFIGURE_DEPENDS src/*.cpp src/*.c)
+add_library(${COMPILE_ID} SHARED ${sources})
+target_include_directories(${COMPILE_ID} PRIVATE . src include shared)
+target_compile_definitions(${COMPILE_ID} PRIVATE MOD_ID="${COMPILE_ID}" VERSION="${MOD_VERSION}")
+target_compile_options(${COMPILE_ID} PRIVATE -frtti -fexceptions -fvisibility=hidden)
+target_link_options(${COMPILE_ID} PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
+target_link_libraries(${COMPILE_ID} PRIVATE log)
+qpm_apply_toolchain(${COMPILE_ID})
 
-add_compile_options(-frtti -fexceptions -fvisibility=hidden -fPIE -fPIC)
-
-# Include. Include order matters!
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/utils.cmake)
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/qpm.cmake)
-
-if(CMAKE_BUILD_TYPE STREQUAL "Release" OR ${CMAKE_BUILD_TYPE} STREQUAL "RelWithDebInfo" OR ${CMAKE_BUILD_TYPE} STREQUAL "MinSizeRel")
-        # Better optimizations
-        add_compile_options(-O3)
-
-        # LTO
-        set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
-        add_compile_options(-flto)
-endif()
-
-if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR ${CMAKE_BUILD_TYPE} STREQUAL "RelWithDebInfo")
-        add_compile_options(-g)
-endif()
-
-# Targets
-if(QUEST)
-        include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/targets/quest.cmake)
-endif()
-
-# Post build
-include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strip.cmake)
-
-# stop symbols leaking
-# TODO: Fix
-# add_link_options(-Wl, --exclude-libs, ALL)
-# CMake project(VERSION) accepts only numeric major.minor.patch, while the
-# QMOD package can use a semver prerelease suffix such as 0.3.0-alpha.1.
-string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" PACKAGE_VERSION_NUMERIC "${PACKAGE_VERSION}")
-if(PACKAGE_VERSION_NUMERIC STREQUAL "")
-        message(FATAL_ERROR "Invalid numeric prefix in package version: ${PACKAGE_VERSION}")
-endif()
-project( transparency
-        VERSION ${PACKAGE_VERSION_NUMERIC})
-
-add_compile_definitions(MOD_ID="${CMAKE_PROJECT_NAME}")
-add_compile_definitions(VERSION="${PACKAGE_VERSION}")
-
-# Set COMPILE_ID for qpm purposes
-set(COMPILE_ID ${CMAKE_PROJECT_NAME})
-
-# recursively get all src files
-RECURSE_FILES(cpp_file_list ${SOURCE_DIR}/*.cpp)
-RECURSE_FILES(c_file_list ${SOURCE_DIR}/*.c)
-
-add_library(
-        ${CMAKE_PROJECT_NAME}
-        SHARED
-        ${cpp_file_list}
-        ${c_file_list}
+add_custom_command(TARGET ${COMPILE_ID} POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${COMPILE_ID}>/debug"
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:${COMPILE_ID}>" "$<TARGET_FILE_DIR:${COMPILE_ID}>/debug/"
+    COMMAND "${CMAKE_STRIP}" --strip-all "$<TARGET_FILE:${COMPILE_ID}>"
+    VERBATIM
 )
-
-# for inline hook
-target_link_libraries(${CMAKE_PROJECT_NAME} PRIVATE -llog)
-
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${INCLUDE_DIR})
-target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE ${SHARED_DIR})

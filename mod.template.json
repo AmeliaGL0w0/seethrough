@@ -3,14 +3,35 @@
   "_QPVersion": "1.1.0",
   "name": "SeeThrough",
   "id": "${mod_id}",
-  "author": "LazyCoder744",
+  "author": "LazyCoder744, AmeliaGL0w0",
   "version": "${version}",
   "packageId": "com.beatgames.beatsaber",
-  "packageVersion": "1.45.3_30054",
+  "packageVersion": "1.47.0_38915",
   "description": "Passthrough environments for Beat Saber gameplay and menus. Based on Transparency by LazyCoder744.",
-  "dependencies": [],
+  "dependencies": [
+    {
+      "id": "bsml",
+      "version": "^0.7.1",
+      "required": true
+    },
+    {
+      "id": "metacore",
+      "version": "^2.0.8",
+      "required": true
+    },
+    {
+      "id": "metacore-bs",
+      "version": "^1.1.2",
+      "required": true
+    },
+    {
+      "id": "songcore",
+      "version": "^1.4.1",
+      "required": true
+    }
+  ],
   "modFiles": [
-    "${binary}"
+    "libtransparency.so"
   ],
   "libraryFiles": [],
   "fileCopies": [],
