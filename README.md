@@ -35,11 +35,14 @@ passthrough defaults to off.
 
 ## Quest manifest requirements
 
-SeeThrough requests that Quest hide the boundary while passthrough is
-active. The request depends on support from the headset and both of the
-following entries in the repatched Beat Saber APK.
+Repatch the Beat Saber APK with all three entries below. On Quest 3,
+OpenXR skips `XR_FB_passthrough` when the `PASSTHROUGH` feature is missing,
+even if Android grants `BOUNDARY_VISIBILITY`. The other two entries allow
+SeeThrough to request that Quest hide the boundary while the passthrough
+layer is active.
 
 ```xml
+<uses-feature android:name="com.oculus.feature.PASSTHROUGH" />
 <uses-feature android:name="com.oculus.feature.CONTEXTUAL_BOUNDARYLESS_APP" />
 <uses-permission android:name="com.oculus.permission.BOUNDARY_VISIBILITY" />
 ```
