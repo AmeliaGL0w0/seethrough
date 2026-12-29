@@ -1,3 +1,7 @@
+# AI disclousure
+
+This project is basically **100%** generated with AI, both the initial mod and this fork. I wasted a whole week with ChatGPT trying to race until my free Plus subscribtion expired to get the most out of it, and I'm definitely ashamed of wasting all this time. The entire reason this exists is that I just wanted to build the old Transparency mod for 1.45.3, noticed that bloom makes passthrough black, and after going through hell and back and forth with ChatGPT, I decided "eh, why not, if I'm already vibing this might as well go all the way". I won't provide any further support on this, but if someone wants to maintain this or rewrite with actually readable code, feel free to fork this.
+
 # SeeThrough
 
 SeeThrough brings real-world passthrough into native Quest Beat Saber
