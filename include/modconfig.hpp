@@ -1,5 +1,5 @@
 #pragma once
-#include "config-utils/shared/config-utils.hpp"
+#include "config-utils/config-utils.hpp"
 
 // Keep existing live settings compatible with previous SeeThrough installs.
 DECLARE_CONFIG(ModConfig) {

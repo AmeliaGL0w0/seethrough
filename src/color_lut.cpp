@@ -3,8 +3,8 @@
 #include "GlobalNamespace/OVRPassthroughColorLut.hpp"
 #include "GlobalNamespace/OVROverlay.hpp"
 #include "UnityEngine/Color.hpp"
-#include "beatsaber-hook/shared/types.hpp"
-#include "beatsaber-hook/shared/safeptr.hpp"
+#include "beatsaber-hook/types.hpp"
+#include "beatsaber-hook/safeptr.hpp"
 
 #include <android/log.h>
 #include <algorithm>
@@ -16,10 +16,10 @@ constexpr int kLutSize = kLutSide * kLutSide * kLutSide;
 SeeThroughColor::Settings settings;
 bool dirty = true;
 int lutUpdates = 0;
-// Non-owning identity caches: never dereferenced. Track both the Unity
-// layer and the OVR overlay so a newly created overlay reapplies the LUT.
-::GlobalNamespace::OVRPassthroughLayer* appliedLayerPtr = nullptr;
-::GlobalNamespace::OVROverlay* appliedOverlayPtr = nullptr;
+// Reapply after Unity replaces the layer or OVR recreates its overlay.
+// Keep only their identities across frames and scene changes.
+int appliedLayerInstance = 0;
+int appliedOverlayInstance = 0;
 int appliedOverlayId = -1;
 // GC-rooted across scene transitions. The Unity OVR layer also holds this
 // object while the LUT style is active.
@@ -161,10 +161,11 @@ void Apply(::GlobalNamespace::OVRPassthroughLayer* layer) {
   // Always force an opaque passthrough camera; do not expose an opacity slider.
   layer->set_textureOpacity(1.0f);
   auto overlay = layer->__cordl_internal_get_passthroughOverlay();
-  auto* overlayPtr = overlay ? overlay.operator->() : nullptr;
-  const int overlayId = overlayPtr ? overlayPtr->get_layerId() : -1;
-  if (!dirty && colorLut && appliedLayerPtr == layer &&
-      appliedOverlayPtr == overlayPtr && appliedOverlayId == overlayId)
+  const int layerInstance = layer->GetInstanceID();
+  const int overlayInstance = overlay ? overlay->GetInstanceID() : 0;
+  const int overlayId = overlay ? overlay->get_layerId() : -1;
+  if (!dirty && colorLut && appliedLayerInstance == layerInstance &&
+      appliedOverlayInstance == overlayInstance && appliedOverlayId == overlayId)
     return;
 
   try {
@@ -177,8 +178,8 @@ void Apply(::GlobalNamespace::OVRPassthroughLayer* layer) {
     if (!colorLut) return;
     layer->SetColorLut(colorLut.ptr(), 1.0f);
     layer->SetStyleDirty();
-    appliedLayerPtr = layer;
-    appliedOverlayPtr = overlayPtr;
+    appliedLayerInstance = layerInstance;
+    appliedOverlayInstance = overlayInstance;
     appliedOverlayId = overlayId;
     dirty = false;
     ++lutUpdates;

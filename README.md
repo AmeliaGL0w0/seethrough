@@ -5,7 +5,17 @@ This project is basically **100%** generated with AI, both the initial mod and t
 # SeeThrough
 
 SeeThrough brings real-world passthrough into native Quest Beat Saber
-(**1.45.3_30054**), based on the original Transparency mod by LazyCoder744.
+(**1.47.0_38915**), based on the original Transparency mod by LazyCoder744.
+
+**SeeThrough 1.0.1 requires GraphicsTweaks 0.2.3** (QMOD ID
+`graphicstweaks`, range `^0.2.3`). Install
+[GraphicsTweaks.qmod](https://github.com/FrozenAlex/GraphicsTweaks/releases/download/v0.2.3/GraphicsTweaks.qmod)
+before `SeeThrough.qmod`. This mod keeps the `transparency` ID and settings.
+
+SeeThrough controls the passthrough layer. GraphicsTweaks adjusts alpha
+for the visible layer with bloom on or off, including when restored bloom
+shaders are enabled. Gameplay passthrough defaults to on and menu
+passthrough defaults to off.
 
 ## Features
 
@@ -17,10 +27,11 @@ SeeThrough brings real-world passthrough into native Quest Beat Saber
   outlines. A miss/energy loss flashes red, low energy pulses red, and zero
   energy ramps red to maximum. Failed menu screen outlines hold red and fade
   away on leaving the results view.
-- Safe map policy: maps requiring Chroma, Noodle or Vivify are protected by
-  default; an explicitly named override is available, but it disables score
-  submission if you turn it on (exception: 100 lane maps from [this](https://beatsaver.com/playlists/1001998) playlist)
-- **No boundary when passthrough is enabled**
+- Passthrough defaults to off for difficulties requiring Chroma, Noodle
+  Extensions or Vivify, suggesting Chroma, or missing verified metadata.
+  Overriding a required mod disables score submission for that play.
+  The [100 lane playlist](https://beatsaver.com/playlists/1001998) provides
+  exceptions by exact map hash.
 
 ## Passthrough permissions
 
@@ -34,9 +45,20 @@ For the complete history from the original **Transparency 0.1.0** through **SeeT
 
 ## Building
 
-Build with `.github/workflows/build.yml`, which packages `SeeThrough.qmod`
-and publishes stripped/debug native libraries. Local builds require the
-QPM CLI, Android NDK from `qpm.json`, and restored Quest dependencies.
+Use QPM2, Ninja and Android NDK 30. Run these commands from the SeeThrough
+repository to restore the published packages in `qpm2.shared.json` and build.
+
+```sh
+qpm2 ndk resolve
+qpm2 restore
+qpm2 s qmod
+python3 tests/verify_package.py
+```
+
+The package test checks the native link, the callback and the required
+QMOD dependencies. Pass the path to the released `GraphicsTweaks.qmod` to
+`tests/verify_package.py` to compare its library with the one used to link
+SeeThrough.
 
 ## Credits
 

@@ -1,0 +1,101 @@
+{
+  "configVersion": "2.0.0",
+  "id": "transparency",
+  "version": "1.0.1",
+  "additionalData": {
+    "url": "https://github.com/AmeliaGL0w0/transparencyupdate",
+    "description": "SeeThrough passthrough environments for Beat Saber on Quest."
+  },
+  "workspace": {
+    "scripts": {
+      "build": [
+        "cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -S . -B build",
+        "cmake --build build"
+      ],
+      "clean": [
+        "cmake --build build --target clean"
+      ],
+      "qmod": [
+        "qpm2 qmod zip"
+      ]
+    },
+    "ndk": "^30.0.16248370",
+    "outBinaries": [
+      "build/libtransparency.so"
+    ],
+    "toolchainOut": "toolchain.json",
+    "cmake": true
+  },
+  "qmod": {
+    "id": "transparency",
+    "template": "mod.template.json",
+    "output": "SeeThrough.qmod",
+    "searchDirs": [
+      "./build",
+      "./extern/libs"
+    ],
+    "includeFiles": []
+  },
+  "dependencies": {
+    "beatsaber-hook": {
+      "versionRange": "^10.1.0",
+      "qmod": "required"
+    },
+    "bs-cordl": {
+      "versionRange": "^4700.0.0",
+      "qmod": "none"
+    },
+    "bsml": {
+      "versionRange": "^0.7.1",
+      "qmod": "required"
+    },
+    "custom-types": {
+      "versionRange": "^1.1.1",
+      "qmod": "required"
+    },
+    "flamingo": {
+      "versionRange": "^1.3.4",
+      "qmod": "required"
+    },
+    "paper2_scotland2": {
+      "versionRange": "^4.9.0",
+      "qmod": "required"
+    },
+    "reflectcpp": {
+      "versionRange": "^0.27.1",
+      "qmod": "required"
+    },
+    "graphicstweaks": {
+      "versionRange": "^0.2.3",
+      "qmod": "required"
+    },
+    "metacore": {
+      "versionRange": "^2.0.8",
+      "qmod": "required"
+    },
+    "metacore-bs": {
+      "versionRange": "^1.1.2",
+      "qmod": "required"
+    },
+    "songcore": {
+      "versionRange": "^1.4.1",
+      "qmod": "required"
+    },
+    "tinyxml2": {
+      "versionRange": "^10.0.0",
+      "qmod": "required"
+    }
+  },
+  "devDependencies": {
+    "config-utils": {
+      "versionRange": "^3.2.1",
+      "qmod": "none"
+    },
+    "scotland2": {
+      "versionRange": "^0.2.0",
+      "qmod": "none"
+    }
+  },
+  "dependenciesDirectory": "extern",
+  "sharedDirectory": "shared"
+}
