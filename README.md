@@ -33,19 +33,11 @@ passthrough defaults to off.
   The [100 lane playlist](https://beatsaver.com/playlists/1001998) provides
   exceptions by exact map hash.
 
-## Quest manifest requirements
+## Passthrough permissions
 
-Repatch the Beat Saber APK with all three entries below. On Quest 3,
-OpenXR skips `XR_FB_passthrough` when the `PASSTHROUGH` feature is missing,
-even if Android grants `BOUNDARY_VISIBILITY`. The other two entries allow
-SeeThrough to request that Quest hide the boundary while the passthrough
-layer is active.
+In order for passthrough to be accessible to the game, you need to enable **"Passthrough to headset cameras"** permission on MBF. This also allows the mod to toggle the boundary off or on, depending on whether passthrough is on or off
 
-```xml
-<uses-feature android:name="com.oculus.feature.PASSTHROUGH" />
-<uses-feature android:name="com.oculus.feature.CONTEXTUAL_BOUNDARYLESS_APP" />
-<uses-permission android:name="com.oculus.permission.BOUNDARY_VISIBILITY" />
-```
+<img width="735" height="1183" alt="mbf" src="https://github.com/user-attachments/assets/06c69524-0fc4-4f1b-9215-72c2e5d0fa64" />
 
 ## Maintainer handoff
 
