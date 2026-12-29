@@ -45,8 +45,11 @@ deps = check_archive(root / config["qmod"]["output"], st, "transparency", config
 for name, dep in config["dependencies"].items():
     if dep["qmod"] == "required":
         assert deps[name]["required"] and deps[name]["version"] == dep["versionRange"], name
+        assert deps[name].get("downloadIfMissing"), name
 assert deps["graphicstweaks"]["version"] == "^0.2.3"
-assert "Shared library: [libgraphicstweaks.so]" in inspect(st, "readelf", "-d")
+linked = inspect(st, "readelf", "-d")
+assert "Shared library: [libbsml.so]" in linked
+assert "Shared library: [libgraphicstweaks.so]" in linked
 assert "libtransparency.so" not in inspect(gt, "readelf", "-d")
 assert callback in symbols(st, "--undefined-only")
 assert {"setup", "late_load", query} <= symbols(st, "--defined-only")

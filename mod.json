@@ -13,21 +13,25 @@
     {
       "version": "^0.7.1",
       "id": "bsml",
+      "downloadIfMissing": "https://github.com/bsq-ports/Quest-BSML/releases/download/v0.7.1/BSML.qmod",
       "required": true
     },
     {
       "version": "^2.0.8",
       "id": "metacore",
+      "downloadIfMissing": "https://github.com/Metalit/MetaCore/releases/download/v2.0.8/MetaCore.qmod",
       "required": true
     },
     {
       "version": "^1.1.2",
       "id": "metacore-bs",
+      "downloadIfMissing": "https://github.com/Metalit/MetaCoreBS/releases/download/v1.1.2/MetaCoreBS.qmod",
       "required": true
     },
     {
       "version": "^1.4.1",
       "id": "songcore",
+      "downloadIfMissing": "https://github.com/raineaeternal/Quest-SongCore/releases/download/v1.4.1/SongCore.qmod",
       "required": true
     },
     {

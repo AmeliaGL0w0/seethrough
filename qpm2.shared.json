@@ -123,7 +123,7 @@
     },
     "bsml": {
       "restoredVersion": "0.7.1",
-      "qpkgChecksum": "d603c9658eb6f6b2e336793ca39f71934a69b2f34da82c0ab93b8669267feeed",
+      "qpkgChecksum": "f83875a49515b1fffe54c4e8771860eaf69576ce4c70d4e629d33356fdc949f2",
       "restoredBinaries": [
         "build/libbsml.so"
       ],
@@ -159,23 +159,15 @@
     },
     "graphicstweaks": {
       "restoredVersion": "0.2.3",
-      "qpkgChecksum": "ff0ea773b128707339436d6be4f0c1288644b5391af6c8c4457dc808cabf1345",
+      "qpkgChecksum": "50b30b0d1cf38b4b71dcb08cff35dc23de77855d6143728225b29b151c96bb32",
       "restoredBinaries": [
         "build/libgraphicstweaks.so"
       ],
       "restoredEnv": {}
     },
-    "image-utils": {
-      "restoredVersion": "0.2.0",
-      "qpkgChecksum": "69cc7d0e62eb29bd230b6308b8eff2d765d3e83f3bc6011d5955b065377fcdcd",
-      "restoredBinaries": [
-        "build/arm64-v8a/libimageutils.so"
-      ],
-      "restoredEnv": {}
-    },
     "lapiz": {
       "restoredVersion": "0.4.1",
-      "qpkgChecksum": "c5c48fb005d5743eaa402837b7da1c16f975fc5b9fc4d86fa29c7abf88b202e3",
+      "qpkgChecksum": "7b2a466244107184ab96f1ba03dc313e4e5296ac600b6f9aa545c8819f8baa49",
       "restoredBinaries": [
         "build/liblapiz.so"
       ],
@@ -189,7 +181,7 @@
     },
     "metacore": {
       "restoredVersion": "2.0.8",
-      "qpkgChecksum": "84ce5e6f88988dfbed9f49e02f784fb43139e4ee5aec3979fcc9bba50430cbbe",
+      "qpkgChecksum": "9daf4289cd8f1113fd813bd8e0fb719caa80f74af9b1aa7edafcb87cc8aee21d",
       "restoredBinaries": [
         "build/libmetacore.so"
       ],
@@ -197,7 +189,7 @@
     },
     "metacore-bs": {
       "restoredVersion": "1.1.2",
-      "qpkgChecksum": "6130cd23280cc98ee5342b7c325a56c158ac9e5338496b22b6fb02677ad59b19",
+      "qpkgChecksum": "e6d4354bb6bf583d332239c4f66976be4196a09ae5a6558d0e02eb8ad8538190",
       "restoredBinaries": [
         "build/libmetacore-bs.so"
       ],
@@ -229,7 +221,7 @@
     },
     "songcore": {
       "restoredVersion": "1.4.1",
-      "qpkgChecksum": "ca60d960c07cf41d4ed4326f4c4eab09ec24654b205200688859831110c3286e",
+      "qpkgChecksum": "aa32de2985a2bb6684dd81ee88a7f6e690aff94926e246fa29167aefe6d4ace4",
       "restoredBinaries": [
         "build/libsongcore.so"
       ],

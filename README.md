@@ -8,9 +8,9 @@ SeeThrough brings real-world passthrough into native Quest Beat Saber
 (**1.47.0_38915**), based on the original Transparency mod by LazyCoder744.
 
 **SeeThrough 1.0.1 requires GraphicsTweaks 0.2.3** (QMOD ID
-`graphicstweaks`, range `^0.2.3`). Install the matching local
-`GraphicsTweaks.qmod` before `SeeThrough.qmod` while the new GT release
-is unpublished. This mod keeps the `transparency` ID and settings.
+`graphicstweaks`, range `^0.2.3`). Install
+[GraphicsTweaks.qmod](https://github.com/FrozenAlex/GraphicsTweaks/releases/download/v0.2.3/GraphicsTweaks.qmod)
+before `SeeThrough.qmod`. This mod keeps the `transparency` ID and settings.
 
 SeeThrough controls the passthrough layer. GraphicsTweaks adjusts alpha
 for the visible layer with bloom on or off, including when restored bloom
@@ -45,22 +45,20 @@ For the complete history from the original **Transparency 0.1.0** through **SeeT
 
 ## Building
 
-Use QPM2, Ninja and Android NDK 30. To build against a local checkout,
-build GraphicsTweaks first and export its matching QPKG. Run the following
-from the SeeThrough repository with the other 1.47 dependencies available.
+Use QPM2, Ninja and Android NDK 30. Run these commands from the SeeThrough
+repository to restore the published packages in `qpm2.shared.json` and build.
 
 ```sh
-qpm2 install --path ../GraphicsTweaks-Passthrough/graphicstweaks.qpkg
-qpm2 restore --update
 qpm2 ndk resolve
+qpm2 restore
 qpm2 s qmod
-python3 tests/verify_package.py ../GraphicsTweaks-Passthrough/GraphicsTweaks.qmod
+python3 tests/verify_package.py
 ```
 
 The package test checks the native link, the callback and the required
-QMOD dependencies. Passing the GT QMOD also compares its library with
-the one used to link SeeThrough. Clean CI builds require the matching
-GraphicsTweaks QPKG to be available from the registry.
+QMOD dependencies. Pass the path to the released `GraphicsTweaks.qmod` to
+`tests/verify_package.py` to compare its library with the one used to link
+SeeThrough.
 
 ## Credits
 
