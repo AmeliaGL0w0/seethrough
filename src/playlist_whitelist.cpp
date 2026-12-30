@@ -1,4 +1,5 @@
 #include "playlist_whitelist.hpp"
+#include "logging.hpp"
 
 #include "UnityEngine/AsyncOperation.hpp"
 #include "UnityEngine/Networking/UnityWebRequest.hpp"
@@ -8,7 +9,6 @@
 #include "UnityEngine/Networking/UnityWebRequestAsyncOperation.hpp"
 #include "beatsaber-hook/rapidjson/include/rapidjson/document.h"
 
-#include <android/log.h>
 #include <algorithm>
 #include <cctype>
 #include <functional>
@@ -45,8 +45,7 @@ std::string Lower(std::string value) {
 void Unavailable(char const* reason) {
   whitelistedHashes.clear(); // Fail closed: never trust stale/partial data.
   state = LoadState::Unavailable;
-  __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                      "MAP_WHITELIST unavailable (%s); default map policy retained", reason);
+  WARNING("MAP_WHITELIST unavailable ({}); default map policy retained", reason);
   Notify();
 }
 
@@ -81,9 +80,7 @@ void ParsePlaylist(std::string const& json) {
   // An invalid entry is not grounds to trust it, but valid entries remain usable.
   whitelistedHashes = std::move(hashes);
   state = LoadState::Ready;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "MAP_WHITELIST loaded playlist=1001998 maps=%zu skipped=%u",
-                      whitelistedHashes.size(), skipped);
+  INFO("MAP_WHITELIST loaded playlist=1001998 maps={} skipped={}", whitelistedHashes.size(), skipped);
   Notify();
 }
 
@@ -91,10 +88,8 @@ void ReadResponse(UnityEngine::Networking::UnityWebRequest* request) {
   using Request = UnityEngine::Networking::UnityWebRequest;
   if (request->get_result() != Request::Result::Success ||
       request->get_responseCode() != 200) {
-    __android_log_print(ANDROID_LOG_WARN, "Transparency",
-        "MAP_WHITELIST HTTP/result failure code=%lld result=%d",
-        static_cast<long long>(request->get_responseCode()),
-        static_cast<int>(request->get_result()));
+    WARNING("MAP_WHITELIST HTTP/result failure code={} result={}",
+            request->get_responseCode(), static_cast<int>(request->get_result()));
     Unavailable("HTTP / connection error");
     return;
   }
@@ -146,8 +141,7 @@ void StartOnce(void (*onChanged)()) {
     using Action = System::Action_1<UnityEngine::AsyncOperation*>;
     operation->add_completed(custom_types::MakeDelegate<Action*>(
         std::function<void(UnityEngine::AsyncOperation*)>(OnPlaylistDownloaded)));
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MAP_WHITELIST startup fetch requested (one HTTPS request)");
+    INFO("MAP_WHITELIST startup fetch requested (one HTTPS request)");
   } catch (...) {
     Unavailable("request setup exception");
   }

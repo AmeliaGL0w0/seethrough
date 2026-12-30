@@ -38,7 +38,6 @@ target_include_directories(${COMPILE_ID} PRIVATE . src include shared)
 target_compile_definitions(${COMPILE_ID} PRIVATE MOD_ID="${COMPILE_ID}" VERSION="${MOD_VERSION}")
 target_compile_options(${COMPILE_ID} PRIVATE -frtti -fexceptions -fvisibility=hidden)
 target_link_options(${COMPILE_ID} PRIVATE -Wl,--exclude-libs,ALL -Wl,--no-undefined)
-target_link_libraries(${COMPILE_ID} PRIVATE log)
 qpm_apply_toolchain(${COMPILE_ID})
 
 add_custom_command(TARGET ${COMPILE_ID} POST_BUILD

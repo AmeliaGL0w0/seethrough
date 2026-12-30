@@ -1,4 +1,5 @@
 #include "main.hpp"
+#include "logging.hpp"
 #include "freeze_guard.hpp"
 #include "map_policy.hpp"
 #include "playlist_whitelist.hpp"
@@ -54,7 +55,6 @@
 #include "TMPro/TextAlignmentOptions.hpp"
 #include "UnityEngine/Vector3.hpp"
 
-#include <android/log.h>
 #include <atomic>
 #include "graphicstweaks/Passthrough.hpp"
 #include "beatsaber-hook/gc-alloc.hpp"
@@ -209,8 +209,7 @@ void EnforceExclusiveOutlineConfig(char const* context) {
   ResetHealthOutlineAnimation();
   getModConfig().OutlineEffect.SetValue(false);
   getModConfig().OutlineHealthFlash.SetValue(false);
-  __android_log_print(ANDROID_LOG_WARN, "Transparency",
-      "OUTLINE_CONFIG_CONFLICT source=%s both enabled; reset both OFF", context);
+  WARNING("OUTLINE_CONFIG_CONFLICT source={} both enabled; reset both OFF", context);
 }
 
 // BSML's scrollable settings container lays out direct children correctly.
@@ -340,8 +339,6 @@ void PublishPassthroughForScene(bool enabled) {
   GraphicsTweaks::Passthrough::GraphicsTweaks_OnSeeThroughPassthroughChanged(value);
 }
 
-void AndroidInfo(char const* message) { __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s", message); }
-
 constexpr float kOutlineMissFlashDuration = 0.80f;
 constexpr float kOutlineRecoveryFadeDuration = 0.80f;
 constexpr float kOutlineDeathRampDuration = 0.40f;
@@ -467,9 +464,8 @@ void LogPassthroughRuntimeState(char const* context) {
   bool failed = ::GlobalNamespace::OVRManager::HasInsightPassthroughInitFailed();
   int32_t stateValue = static_cast<int32_t>(state);
 
-  __android_log_print(ANDROID_LOG_INFO, "Transparency", "%s: supported=%d initialized=%d pending=%d failed=%d state=%d", context, supported, initialized, pending, failed,
-                      stateValue);
-  PaperLogger.info("{}: supported={}, initialized={}, pending={}, failed={}, state={}", context, supported, initialized, pending, failed, stateValue);
+  INFO("{}: supported={:d} initialized={:d} pending={:d} failed={:d} state={}",
+       context, supported, initialized, pending, failed, stateValue);
 }
 
 ::UnityW<::GlobalNamespace::OVRManager> FindOvrManager() {
@@ -503,7 +499,7 @@ void AttachCameraRigIfAvailable() {
 
   passthroughLayer->__cordl_internal_set_cameraRig(rig);
   passthroughLayer->__cordl_internal_set_cameraRigInitialized(true);
-  PaperLogger.info("Attached OVRCameraRig to passthrough layer.");
+  INFO("Attached OVRCameraRig to passthrough layer.");
 }
 
 ::UnityW<::GlobalNamespace::OVROverlay> GetPassthroughOverlay() {
@@ -540,14 +536,12 @@ void TryCreateOverlayLayerDirectly(char const* context) {
         1, 1, ::GlobalNamespace::OVRPlugin_EyeTextureFormat::Default,
         flags, size, shape);
     if (!created && directOverlayCreateAttemptsRemaining == 0)
-      __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                          "Passthrough overlay creation exhausted retries (%s)", context);
+      WARNING("Passthrough overlay creation exhausted retries ({})", context);
     overlay->set_enabled(true);
     overlay->__cordl_internal_set_hidden(false);
   } catch (...) {
     if (directOverlayCreateAttemptsRemaining == 0)
-      __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                          "Passthrough overlay creation threw (%s)", context);
+      WARNING("Passthrough overlay creation threw ({})", context);
   }
 }
 
@@ -582,17 +576,18 @@ void RequestBoundarySuppression(bool suppress, char const* context) {
     const int code = static_cast<int>(result);
     boundarySuppressionConfirmed = code == 0;
     if (stateChanged || boundarySuppressionConfirmed || boundaryFailureLogBudget-- > 0) {
-      __android_log_print(boundarySuppressionConfirmed ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
-                          "Transparency",
-                          "BOUNDARY_REQUEST source=%s suppressed=%d result=%d manager=%d systemSuppressed=%d",
-                          context, suppress, code, static_cast<bool>(manager),
-                          manager ? static_cast<int>(manager->get_isBoundaryVisibilitySuppressed()) : -1);
+      static constexpr char message[] =
+          "BOUNDARY_REQUEST source={} suppressed={:d} result={} manager={:d} systemSuppressed={}";
+      const bool hasManager = static_cast<bool>(manager);
+      const int systemSuppressed = manager ? static_cast<int>(manager->get_isBoundaryVisibilitySuppressed()) : -1;
+      if (boundarySuppressionConfirmed)
+        INFO(message, context, suppress, code, hasManager, systemSuppressed);
+      else
+        WARNING(message, context, suppress, code, hasManager, systemSuppressed);
     }
   } catch (...) {
     if (boundaryFailureLogBudget-- > 0) {
-      __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                          "BOUNDARY_REQUEST exception source=%s suppressed=%d",
-                          context, suppress);
+      WARNING("BOUNDARY_REQUEST exception source={} suppressed={:d}", context, suppress);
     }
   }
 }
@@ -619,8 +614,7 @@ void SubmitOverlayLayerDirectly(char const* context) {
   } catch (...) {
     static int warningBudget = 3;
     if (warningBudget-- > 0)
-      __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                          "Passthrough overlay submission threw (%s)", context);
+      WARNING("Passthrough overlay submission threw ({})", context);
   }
 }
 
@@ -668,10 +662,8 @@ void AuditPassthroughOverlays(char const* stage) {
       if (strayExampleId == 0) strayExampleId = overlay->GetInstanceID();
     }
   }
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-      "OVR_OVERLAY_AUDIT stage=%s session=%d total=%d passthrough=%d tracked=%d stray=%d exampleStrayId=%d",
-      stage, gameplaySessionId, total, passthroughCount, trackedCount,
-      strayCount, strayExampleId);
+  INFO("OVR_OVERLAY_AUDIT stage={} session={} total={} passthrough={} tracked={} stray={} exampleStrayId={}",
+       stage, gameplaySessionId, total, passthroughCount, trackedCount, strayCount, strayExampleId);
 }
 
 bool ReadEnabledConfig() {
@@ -1042,9 +1034,7 @@ void ApplyEnvironmentAndHudLayout() {
       for (auto child : childrenOf(item)) backgroundStack.push_back(child);
     }
     if (hiddenHudBackgrounds) {
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "HUD_BG_TOP hidden=%d scene=%s",
-                          hiddenHudBackgrounds, gridEnvironmentName.c_str());
+      INFO("HUD_BG_TOP hidden={} scene={}", hiddenHudBackgrounds, gridEnvironmentName);
     }
 
     static constexpr std::array<std::string_view, 6> keep = {
@@ -1112,11 +1102,11 @@ void ApplyEnvironmentAndHudLayout() {
   if (!hudRoots) {
     static int missingHudRootWarnings = 3;
     if (missingHudRootWarnings-- > 0)
-      PaperLogger.warn("No Environment HUD root located; scene objects were not deactivated in this pass (no legacy renderer fallback).");
+      WARNING("No Environment HUD root located; scene objects were not deactivated in this pass (no legacy renderer fallback).");
   }
   if ((hudRoots || objectsHidden) && (objectsHidden || hudParts)) {
-    PaperLogger.info("Environment cleanup: HUD roots={}, positioned={}, deactivated top-level objects={}",
-                     hudRoots, hudParts, objectsHidden);
+    INFO("Environment cleanup: HUD roots={}, positioned={}, deactivated top-level objects={}",
+         hudRoots, hudParts, objectsHidden);
   }
 }
 
@@ -1205,9 +1195,7 @@ void CacheGameplayMenuFeet() {
     }
   }
   if (!source) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MENU_FEET source not yet found; attemptsLeft=%d",
-                        menuFeetSearchBudget);
+    INFO("MENU_FEET source not yet found; attemptsLeft={}", menuFeetSearchBudget);
     return;
   }
   menuFeetSourceTransform = source->get_transform();
@@ -1217,8 +1205,7 @@ void CacheGameplayMenuFeet() {
   auto copy = ::UnityEngine::Object::Instantiate<::UnityEngine::GameObject*>(
       static_cast<::UnityEngine::GameObject*>(source));
   if (!copy) {
-    __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                        "MENU_FEET failed to instantiate standalone gameplay copy");
+    WARNING("MENU_FEET failed to instantiate standalone gameplay copy");
     return;
   }
   copy->SetActive(false);
@@ -1265,9 +1252,7 @@ void CacheGameplayMenuFeet() {
         if (child) stack.push_back(child);
       }
     }
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MENU_FEET gameplay clone created metadataSubtreesRemoved=%d",
-                        excluded);
+    INFO("MENU_FEET gameplay clone created metadataSubtreesRemoved={}", excluded);
   }
   ::UnityEngine::Object::DontDestroyOnLoad(copy);
   gameplayMenuFeetCopy = copy;
@@ -1277,8 +1262,7 @@ void SetGameplayMenuFeetVisible(bool visible) {
   if (!gameplayMenuFeetCopy) return;
   if (gameplayMenuFeetCopy->get_activeSelf() != visible) {
     gameplayMenuFeetCopy->SetActive(visible);
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MENU_FEET gameplayCopy visible=%d", visible);
+    INFO("MENU_FEET gameplayCopy visible={:d}", visible);
   }
 }
 
@@ -1299,15 +1283,13 @@ void PreserveOriginalMenuFeet() {
   if (!wouldBeHidden) return;
   auto wrapper = ::UnityEngine::GameObject::Find(::StringW("Wrapper"));
   if (!wrapper || !wrapper->get_transform()) {
-    __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                        "MENU_FEET cannot protect source: menu Wrapper unavailable");
+    WARNING("MENU_FEET cannot protect source: menu Wrapper unavailable");
     return;
   }
   menuFeetOriginalParent = source->get_parent();
   source->SetParent(wrapper->get_transform(), true);
   menuFeetSourceReparented = true;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "MENU_FEET protected original from parent scene cleanup");
+  INFO("MENU_FEET protected original from parent scene cleanup");
 }
 
 void RestoreOriginalMenuFeetParent() {
@@ -1348,11 +1330,10 @@ void ApplyMenuDecorationsCleanup() {
     hiddenMenuObjects.emplace_back(static_cast<::UnityEngine::GameObject*>(go));
     go->SetActive(false);
     ++disabled;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP disabled path=%s", path.c_str());
-    PaperLogger.info("MENU_CLEANUP disabled path={}", path);
+    INFO("MENU_CLEANUP disabled path={}", path);
   }
   if (disabled) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency", "MENU_CLEANUP summary disabled=%d tracked=%zu", disabled, hiddenMenuObjects.size());
+    INFO("MENU_CLEANUP summary disabled={} tracked={}", disabled, hiddenMenuObjects.size());
   }
 
 }
@@ -1375,9 +1356,7 @@ void RestoreHiddenMenuObjects(bool deferMenuCore = false) {
   hiddenMenuObjects.swap(deferred);
   if (!deferMenuCore && !inLevel) RestoreOriginalMenuFeetParent();
   if (restored || !hiddenMenuObjects.empty()) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MENU_CLEANUP restore restored=%d deferred=%zu",
-                        restored, hiddenMenuObjects.size());
+    INFO("MENU_CLEANUP restore restored={} deferred={}", restored, hiddenMenuObjects.size());
   }
 }
 
@@ -1535,7 +1514,7 @@ bool EnsurePassthroughLayer() {
 
   auto gameObject = ::UnityEngine::GameObject::New_ctor(::StringW(kPassthroughObjectName.data()));
   if (!gameObject) {
-    PaperLogger.warn("Failed to create passthrough layer GameObject.");
+    WARNING("Failed to create passthrough layer GameObject.");
     return false;
   }
 
@@ -1544,7 +1523,7 @@ bool EnsurePassthroughLayer() {
 
   auto layer = gameObject->AddComponent<::GlobalNamespace::OVRPassthroughLayer*>();
   if (!layer) {
-    PaperLogger.warn("Failed to add OVRPassthroughLayer.");
+    WARNING("Failed to add OVRPassthroughLayer.");
     ::UnityEngine::Object::Destroy(gameObject);
     return false;
   }
@@ -1563,8 +1542,7 @@ bool EnsurePassthroughLayer() {
   SetPassthroughVisible(true);
   AuditPassthroughOverlays("after-initial-activation");
   TryCreateOverlayLayerDirectly("EnsurePassthroughLayer");
-  AndroidInfo("Created OVR passthrough underlay.");
-  PaperLogger.info("Created OVR passthrough underlay.");
+  INFO("Created OVR passthrough underlay.");
   return true;
 }
 
@@ -1643,9 +1621,7 @@ bool HasVerifiedBuiltinTutorialController() {
 void EnterLevel(char const* source) {
   FreezeGuard::Cancel("EnterLevel");
   if (inLevel) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "LIFECYCLE EnterLevel duplicate source=%s session=%d",
-                        source, gameplaySessionId);
+    INFO("LIFECYCLE EnterLevel duplicate source={} session={}", source, gameplaySessionId);
     return;
   }
   ++gameplaySessionId;
@@ -1673,8 +1649,7 @@ void EnterLevel(char const* source) {
     } else {
       MapPolicy::BeginAlternativeGameplay(gameplayPassthroughEnabled);
       if (gridEnvironmentName == "TutorialEnvironment")
-        __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                            "TUTORIAL_POLICY controller_not_ready; remain fail-closed");
+        WARNING("TUTORIAL_POLICY controller_not_ready; remain fail-closed");
     }
   }
   gameplayFallbackTick = 0;
@@ -1683,9 +1658,8 @@ void EnterLevel(char const* source) {
   gameplaySawMenuDisappear = false;
   alternativeGameplayCleanupPasses = 0;
   alternativeGameplayCleanupAttempts = 0;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LIFECYCLE EnterLevel begin source=%s session=%d menu=%d sceneTracked=%zu cameras=%zu",
-                      source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
+  INFO("LIFECYCLE EnterLevel begin source={} session={} menu={:d} sceneTracked={} cameras={}",
+       source, gameplaySessionId, inMainMenu, hiddenSceneObjects.size(), changedCameras.size());
   // Restore menu decorations before gameplay, but keep MenuEnvironmentCore
   // disabled until gameplay exits to prevent menu fog leaking into levels.
   // Only a directly following standard gameplay launch after a failed song
@@ -1695,9 +1669,8 @@ void EnterLevel(char const* source) {
       failedRestartOverlayHoldPending &&
       std::string_view(source) == "GameplayCoreInstaller" &&
       !inMainMenu && gameplayPassthroughEnabled && MapPolicy::AllowsPassthrough();
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-      "FAILED_RESTART enter session=%d pending=%d reuse=%d source=%s",
-      gameplaySessionId, failedRestartOverlayHoldPending, reuseFailedRestartOverlay, source);
+  INFO("FAILED_RESTART enter session={} pending={:d} reuse={:d} source={}",
+       gameplaySessionId, failedRestartOverlayHoldPending, reuseFailedRestartOverlay, source);
   failedRestartOverlayHoldPending = false;
   DisableEffect(false, true, reuseFailedRestartOverlay);
   inMainMenu = false;
@@ -1710,8 +1683,7 @@ void EnterLevel(char const* source) {
   directOverlaySubmitFrameIndex = 0;
   ApplyEffectIfNeeded();
   AuditPassthroughOverlays("after-level-start");
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LIFECYCLE EnterLevel complete source=%s session=%d", source, gameplaySessionId);
+  INFO("LIFECYCLE EnterLevel complete source={} session={}", source, gameplaySessionId);
 }
 
 bool IsActualMenuSceneLoaded() {
@@ -1729,11 +1701,11 @@ void EnsureMenuTicker() {
   ::UnityEngine::Object::DontDestroyOnLoad(gameObject);
   if (!gameObject->AddComponent<SeeThroughRuntime::MenuTicker*>()) {
     ::UnityEngine::Object::Destroy(gameObject);
-    AndroidInfo("MENU_TICKER failed to attach Unity Update component.");
+    INFO("MENU_TICKER failed to attach Unity Update component.");
     return;
   }
   menuTickerObject = gameObject;
-  AndroidInfo("MENU_TICKER created persistent menu lifecycle component.");
+  INFO("MENU_TICKER created persistent menu lifecycle component.");
   // A single asynchronous .bplist download, even if the menu gets reopened.
   // Keep the whitelist map policy active regardless of menu visibility.
   PlaylistWhitelist::StartOnce(nullptr);
@@ -1758,7 +1730,7 @@ void ExitLevel(char const* source, bool gameplaySceneAlreadyUnloaded = false,
   gameplaySawMenuDisappear = false;
   alternativeGameplayCleanupPasses = 0;
   alternativeGameplayCleanupAttempts = 0;
-  PaperLogger.info("Exited gameplay session {} ({})", gameplaySessionId, source);
+  INFO("Exited gameplay session {} ({})", gameplaySessionId, source);
 }
 
 void EnterMenu() {
@@ -1777,16 +1749,14 @@ void EnterMenu() {
     // restart. Apply the normal #223 OFF path only if passthrough isn't needed
     // here; the failed-results outline hold/fade remains respected.
     failedRestartOverlayHoldPending = false;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-        "FAILED_RESTART cancelled: destination=menu shouldRun=%d", EffectShouldRun());
+    INFO("FAILED_RESTART cancelled: destination=menu shouldRun={:d}", EffectShouldRun());
     if (!EffectShouldRun()) SetPassthroughVisible(false);
   }
   if (enteringMenuScene) {
     menuOverlayRetryCycles = 0;
     menuOverlayRetryFrames = 0;
     directOverlayCreateAttemptsRemaining = 24;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "MENU_SCENE entered, passthroughEnabled=%d", menuPassthroughEnabled);
+    INFO("MENU_SCENE entered, passthroughEnabled={:d}", menuPassthroughEnabled);
   }
   if (EffectShouldRun()) ApplyEffectIfNeeded();
 }
@@ -1799,9 +1769,8 @@ bool RecoverStaleGameplayMenu(char const* source) {
   auto standardManager =
       ::UnityEngine::Object::FindObjectOfType<::GlobalNamespace::StandardLevelGameplayManager*>(true);
   if (standardManager) return false; // Normal Solo exit hooks own this path.
-  __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                      "LIFECYCLE recovering stale gameplay state source=%s session=%d menuSeenAbsent=%d",
-                      source, gameplaySessionId, gameplaySawMenuDisappear);
+  WARNING("LIFECYCLE recovering stale gameplay state source={} session={} menuSeenAbsent={:d}",
+          source, gameplaySessionId, gameplaySawMenuDisappear);
   ExitLevel(source, true); // Scene was already unloaded at menu recovery.
   EnterMenu();
   return true;
@@ -1881,15 +1850,14 @@ void RegisterGameplaySetupToggle() {
         },
         BSML::MenuType::All);
   } catch (...) {
-    AndroidInfo("BSML gameplay setup toggle registration threw an exception.");
-    PaperLogger.warn("BSML gameplay setup toggle registration threw an exception.");
+    WARNING("BSML gameplay setup toggle registration threw an exception.");
     return;
   }
 
   if (bsmlRegistered) {
-    PaperLogger.info("Registered gameplay setup toggle.");
+    INFO("Registered gameplay setup toggle.");
   } else {
-    PaperLogger.warn("Failed to register gameplay setup toggle.");
+    WARNING("Failed to register gameplay setup toggle.");
   }
 }
 void BuildCustomizationPanel(::UnityEngine::Transform* viewRoot) {
@@ -2208,9 +2176,7 @@ void SeeThroughRuntime::MenuTicker::Update() {
         if (MapPolicy::BeginVerifiedBuiltinTutorial(gameplayPassthroughEnabled)) {
           alternativeGameplayCleanupPasses = 0;
           alternativeGameplayCleanupAttempts = 0;
-          __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                              "TUTORIAL_POLICY late_verified session=%d tick=%d",
-                              gameplaySessionId, gameplayFallbackTick);
+          INFO("TUTORIAL_POLICY late_verified session={} tick={}", gameplaySessionId, gameplayFallbackTick);
         }
       }
       // A verified tutorial may have just changed the policy. Do not create
@@ -2230,9 +2196,8 @@ void SeeThroughRuntime::MenuTicker::Update() {
           if (environmentCleanupDelayFrames > 0) environmentCleanupDelayFrames = 0;
           ApplyEffectIfNeeded();
           ++alternativeGameplayCleanupPasses;
-          __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                              "LIFECYCLE alternate cleanup pass=%d tick=%d",
-                              alternativeGameplayCleanupPasses, gameplayFallbackTick);
+          INFO("LIFECYCLE alternate cleanup pass={} tick={}",
+               alternativeGameplayCleanupPasses, gameplayFallbackTick);
         }
       }
       // Check for dynamically spawned TrackLaneRing objects less frequently
@@ -2251,8 +2216,7 @@ void SeeThroughRuntime::MenuTicker::Update() {
     if (menuLoaded && !menuFeetSourceTransform) CacheGameplayMenuFeet();
     if (pendingAlternativeGameplay && !menuLoaded) {
       if (++pendingAlternativeMenuAbsentSamples >= 2) {
-        __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                            "LIFECYCLE alternate gameplay menu departed; start fallback");
+        INFO("LIFECYCLE alternate gameplay menu departed; start fallback");
         EnterLevel("MenuDepartureAfterEnvironmentSetup");
         return;
       }
@@ -2277,8 +2241,7 @@ void SeeThroughRuntime::MenuTicker::Update() {
       if (menuOverlayRetryCycles >= 3) return;
       ++menuOverlayRetryCycles;
       directOverlayCreateAttemptsRemaining = 24;
-      __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                          "MENU_TICKER overlay retry window=%d", menuOverlayRetryCycles);
+      INFO("MENU_TICKER overlay retry window={}", menuOverlayRetryCycles);
     }
     TryCreateOverlayLayerDirectly("MenuTicker");
   }
@@ -2306,8 +2269,7 @@ MAKE_HOOK_MATCH(ResultsViewController_DidActivate,
   failureResultsPending = false;
   failureResultsHoldActive = true;
   failureResultsFadeActive = false;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-      "OUTLINE_RESULTS failed panel active; holding full red");
+  INFO("OUTLINE_RESULTS failed panel active; holding full red");
   // The menu setting can be OFF. Enable SeeThrough just for the failed
   // results view, respecting the player's original setting on departure.
   EnterMenu();
@@ -2326,9 +2288,7 @@ MAKE_HOOK_MATCH(ResultsViewController_DidDeactivate,
     failureResultsHoldActive = false;
     failureResultsFadeActive = true;
     failureResultsFadeStartedAt = std::chrono::steady_clock::now();
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-        "OUTLINE_RESULTS panel closed; fading full red to zero in %.2fs",
-        kFailureResultsFadeSeconds);
+    INFO("OUTLINE_RESULTS panel closed; fading full red to zero in {:.2f}s", kFailureResultsFadeSeconds);
   }
   ResultsViewController_DidDeactivate(self, removedFromHierarchy,
                                       screenSystemDisabling);
@@ -2337,17 +2297,15 @@ MAKE_HOOK_MATCH(ResultsViewController_DidDeactivate,
 MAKE_HOOK_MATCH(MainMenuViewController_DidActivate, &::GlobalNamespace::MainMenuViewController::DidActivate, void,
                 ::GlobalNamespace::MainMenuViewController* self, bool firstActivation, bool addedToHierarchy, bool screenSystemEnabling) {
   MainMenuViewController_DidActivate(self, firstActivation, addedToHierarchy, screenSystemEnabling);
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LIFECYCLE MainMenu DidActivate inLevel=%d session=%d", inLevel, gameplaySessionId);
+  INFO("LIFECYCLE MainMenu DidActivate inLevel={:d} session={}", inLevel, gameplaySessionId);
   if (inLevel) ExitLevel("MainMenuActivationFallback", true);
   EnterMenu();
 }
 
 MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::GameplayCoreInstaller::InstallBindings, void, ::GlobalNamespace::GameplayCoreInstaller* self) {
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LIFECYCLE GameplayCoreInstaller begin inLevel=%d", inLevel);
+  INFO("LIFECYCLE GameplayCoreInstaller begin inLevel={:d}", inLevel);
   GameplayCoreInstaller_InstallBindings(self);
-  AndroidInfo("LIFECYCLE GameplayCoreInstaller original complete");
+  INFO("LIFECYCLE GameplayCoreInstaller original complete");
   // Compare the *launched* beatmapKey against SongCore's selected difficulty.
   // If the metadata is stale or missing for a custom level, fail closed.
   auto sceneData = self->_sceneSetupData;
@@ -2368,21 +2326,15 @@ MAKE_HOOK_MATCH(GameplayCoreInstaller_InstallBindings, &::GlobalNamespace::Gamep
 }
 
 MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::EnvironmentSceneSetup::InstallBindings, void, ::GlobalNamespace::EnvironmentSceneSetup* self) {
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LIFECYCLE EnvironmentSceneSetup begin inLevel=%d inMenu=%d",
-                      inLevel, inMainMenu);
+  INFO("LIFECYCLE EnvironmentSceneSetup begin inLevel={:d} inMenu={:d}", inLevel, inMainMenu);
   // Data is supplied by the game's actual EnvironmentSceneSetup installer.
   // This gates visual changes to GridEnvironment, not arbitrary "Cube" names.
   auto sceneSetup = self->_sceneSetupData;
   gridEnvironmentName = sceneSetup ? ToStdString(sceneSetup->environmentSerializedName) : "";
   gridEnvironmentActive = gridEnvironmentName == "GridEnvironment";
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "GRID_ENV detected scene=%s grid=%d inLevel=%d",
-                      gridEnvironmentName.c_str(), gridEnvironmentActive, inLevel);
+  INFO("GRID_ENV detected scene={} grid={:d} inLevel={:d}", gridEnvironmentName, gridEnvironmentActive, inLevel);
   EnvironmentSceneSetup_InstallBindings(self);
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "LIFECYCLE EnvironmentSceneSetup original complete inLevel=%d",
-                      inLevel);
+  INFO("LIFECYCLE EnvironmentSceneSetup original complete inLevel={:d}", inLevel);
   // Environment setup precedes GameplayCoreInstaller during some level
   // restarts, even after the menu scene has already disappeared. Do NOT enter
   // fallback gameplay synchronously here: that would classify a modded map
@@ -2393,17 +2345,15 @@ MAKE_HOOK_MATCH(EnvironmentSceneSetup_InstallBindings, &::GlobalNamespace::Envir
     EnsureMenuTicker();
     pendingAlternativeGameplay = true;
     pendingAlternativeMenuAbsentSamples = 0;
-    AndroidInfo("LIFECYCLE gameplay setup deferred for installer or ticker fallback");
+    INFO("LIFECYCLE gameplay setup deferred for installer or ticker fallback");
   }
   if (inLevel) {
     // Campaign Restart recreates EnvironmentSceneSetup while inLevel remains
     // true. A previous 3-pass fallback budget may be exhausted, leaving the
     // newly instantiated scenery visible. New environment objects invalidate
     // references from the old environment; never dereference them here.
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "LIFECYCLE environment setup in session=%d: refresh cleanup; oldSceneObjects=%zu oldHud=%zu oldCameras=%zu",
-                        gameplaySessionId, hiddenSceneObjects.size(),
-                        modifiedHudTransforms.size(), changedCameras.size());
+    INFO("LIFECYCLE environment setup in session={}: refresh cleanup; oldSceneObjects={} oldHud={} oldCameras={}",
+         gameplaySessionId, hiddenSceneObjects.size(), modifiedHudTransforms.size(), changedCameras.size());
     AuditPassthroughOverlays("before-environment-refresh");
     hiddenSceneObjects.clear();
     modifiedHudTransforms.clear();
@@ -2582,16 +2532,16 @@ MAKE_HOOK_MATCH(StandardLevelGameplayManager_OnDestroy,
       inLevel && failed && EffectShouldRun() && passthroughLayer &&
       !IsActualMenuSceneLoaded();
   failedRestartOverlayHoldPending = holdForPotentialRestart;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-      "FAILED_RESTART destroy session=%d gameState=%d endState=%d failed=%d hold=%d",
-      gameplaySessionId, gameState, endState, failed, holdForPotentialRestart);
+  INFO("FAILED_RESTART destroy session={} gameState={} endState={} failed={:d} hold={:d}",
+       gameplaySessionId, gameState, endState, failed, holdForPotentialRestart);
   ExitLevel("OnDestroy", false, holdForPotentialRestart);
   StandardLevelGameplayManager_OnDestroy(self);
 }
 
 // Load persisted configuration before installing hooks.
 MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
-  AndroidInfo("setup entered");
+  Paper::Logger::RegisterFileContextId(Logger.tag);
+  INFO("setup entered");
   *info = modInfo.to_c();
 
   getModConfig().Init(modInfo);
@@ -2618,15 +2568,12 @@ MOD_EXTERN_FUNC void setup(CModInfo *info) noexcept {
   colorSettings.contrast = ReadFloatConfig(kContrastConfigKey, kDefaultPassthroughContrast, -1.0f, 1.0f);
   SeeThroughColor::SetSettings(colorSettings);
 
-  // File logging
-  Paper::Logger::RegisterFileContextId(PaperLogger.tag);
-
-  PaperLogger.info("Completed setup!");
+  INFO("Completed setup!");
 }
 
 // Called later on in the game loading - a good time to install function hooks
 MOD_EXTERN_FUNC void late_load() noexcept {
-  AndroidInfo("late_load entered");
+  INFO("late_load entered");
   FreezeGuard::SetEnabled(true); // Freeze recovery is always enabled. No user toggle.
   MapPolicy::Initialize(getModConfig().AllowProtectedMaps.GetValue(), nullptr);
   i2c::functions::initialize();
@@ -2636,29 +2583,28 @@ MOD_EXTERN_FUNC void late_load() noexcept {
   GraphicsTweaks::Passthrough::GraphicsTweaks_OnSeeThroughPassthroughChanged(
       publishedPassthroughForScene.load(std::memory_order_acquire));
 
-  PaperLogger.info("Installing hooks...");
+  INFO("Installing hooks...");
 
-  INSTALL_HOOK(PaperLogger, MainMenuViewController_DidActivate);
-  INSTALL_HOOK(PaperLogger, ResultsViewController_DidActivate);
-  INSTALL_HOOK(PaperLogger, ResultsViewController_DidDeactivate);
-  INSTALL_HOOK(PaperLogger, GameplayCoreInstaller_InstallBindings);
-  INSTALL_HOOK(PaperLogger, EnvironmentSceneSetup_InstallBindings);
-  INSTALL_HOOK(PaperLogger, GridCube_Renderer_set_enabled);
-  INSTALL_HOOK(PaperLogger, GridCube_ColorWasSet);
-  INSTALL_HOOK(PaperLogger, BeatLine_ManualUpdate);
-  INSTALL_HOOK(PaperLogger, GameEnergyCounter_ProcessEnergyChange);
-  INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_Update);
-  INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_HandleSongDidFinish);
-  INSTALL_HOOK(PaperLogger, StandardLevelGameplayManager_OnDestroy);
-  AndroidInfo("hooks installed");
+  INSTALL_HOOK(Logger, MainMenuViewController_DidActivate);
+  INSTALL_HOOK(Logger, ResultsViewController_DidActivate);
+  INSTALL_HOOK(Logger, ResultsViewController_DidDeactivate);
+  INSTALL_HOOK(Logger, GameplayCoreInstaller_InstallBindings);
+  INSTALL_HOOK(Logger, EnvironmentSceneSetup_InstallBindings);
+  INSTALL_HOOK(Logger, GridCube_Renderer_set_enabled);
+  INSTALL_HOOK(Logger, GridCube_ColorWasSet);
+  INSTALL_HOOK(Logger, BeatLine_ManualUpdate);
+  INSTALL_HOOK(Logger, GameEnergyCounter_ProcessEnergyChange);
+  INSTALL_HOOK(Logger, StandardLevelGameplayManager_Update);
+  INSTALL_HOOK(Logger, StandardLevelGameplayManager_HandleSongDidFinish);
+  INSTALL_HOOK(Logger, StandardLevelGameplayManager_OnDestroy);
+  INFO("hooks installed");
 
   RegisterGameplaySetupToggle();
   BSML::Register::RegisterMainMenu<
       SeeThroughRuntime::CustomizationFlowCoordinator*>(
       "SeeThrough", "Customize passthrough appearance");
 
-  PaperLogger.info("Installed all hooks!");
-  AndroidInfo("late_load completed");
+  INFO("late_load completed");
 }
 
 // Export a tiny, thread-safe ABI. Consumers must not dereference Unity/IL2CPP

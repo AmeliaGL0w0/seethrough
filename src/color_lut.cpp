@@ -1,4 +1,5 @@
 #include "color_lut.hpp"
+#include "logging.hpp"
 
 #include "GlobalNamespace/OVRPassthroughColorLut.hpp"
 #include "GlobalNamespace/OVROverlay.hpp"
@@ -6,7 +7,6 @@
 #include "beatsaber-hook/types.hpp"
 #include "beatsaber-hook/safeptr.hpp"
 
-#include <android/log.h>
 #include <algorithm>
 #include <cmath>
 
@@ -183,13 +183,12 @@ void Apply(::GlobalNamespace::OVRPassthroughLayer* layer) {
     appliedOverlayId = overlayId;
     dirty = false;
     ++lutUpdates;
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-        "COLOR_LUT applied mode=%d overlayId=%d updates=%d brightness=%.2f contrast=%.2f",
-        static_cast<int>(settings.mode), overlayId, lutUpdates, settings.brightness, settings.contrast);
+    INFO("COLOR_LUT applied mode={} overlayId={} updates={} brightness={:.2f} contrast={:.2f}",
+         static_cast<int>(settings.mode), overlayId, lutUpdates, settings.brightness, settings.contrast);
   } catch (...) {
     // Keep dirty so the layer can retry when OVR becomes initialized.
     dirty = true;
-    __android_log_print(ANDROID_LOG_WARN, "Transparency", "COLOR_LUT application failed; will retry");
+    WARNING("COLOR_LUT application failed; will retry");
   }
 }
 }  // namespace SeeThroughColor

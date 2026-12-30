@@ -1,6 +1,6 @@
 #include "freeze_guard.hpp"
+#include "logging.hpp"
 
-#include <android/log.h>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -43,8 +43,7 @@ void RecoverFromStall(int session, int64_t stallMs) {
       "kill -STOP %ld || exit 2; sleep 0.2; "
       "kill -CONT %ld; trap - EXIT", pid, pid, pid);
   if (length <= 0 || static_cast<size_t>(length) >= sizeof(command)) {
-    __android_log_print(ANDROID_LOG_ERROR, "Transparency",
-                        "FREEZE_GUARD command formatting failed");
+    ERROR("FREEZE_GUARD command formatting failed");
     return;
   }
 
@@ -52,15 +51,12 @@ void RecoverFromStall(int session, int64_t stallMs) {
   char opt[] = "-c";
   char* const args[] = {shell, opt, command, nullptr};
   pid_t helperPid = -1;
-  __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                      "FREEZE_GUARD timeout: session=%d stalledMs=%lld; starting STOP/CONT helper",
-                      session, static_cast<long long>(stallMs));
+  WARNING("FREEZE_GUARD timeout: session={} stalledMs={}; starting STOP/CONT helper", session, stallMs);
 
   const int result = posix_spawn(&helperPid, "/system/bin/sh",
                                  nullptr, nullptr, args, environ);
   if (result != 0) {
-    __android_log_print(ANDROID_LOG_ERROR, "Transparency",
-                        "FREEZE_GUARD posix_spawn failed: errno=%d", result);
+    ERROR("FREEZE_GUARD posix_spawn failed: errno={}", result);
     return;
   }
 
@@ -71,9 +67,7 @@ void RecoverFromStall(int session, int64_t stallMs) {
   do {
     waited = waitpid(helperPid, &status, 0);
   } while (waited == -1 && errno == EINTR);
-  __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                      "FREEZE_GUARD helper finished: pid=%ld wait=%ld status=%d",
-                      static_cast<long>(helperPid), static_cast<long>(waited), status);
+  WARNING("FREEZE_GUARD helper finished: pid={} wait={} status={}", helperPid, waited, status);
 }
 
 void* WatchdogThread(void*) {
@@ -112,13 +106,10 @@ void SetEnabled(bool value) {
       const int result = pthread_create(&thread, nullptr, WatchdogThread, nullptr);
       if (result == 0) {
         pthread_detach(thread);
-        __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                            "FREEZE_GUARD native watchdog started; stall threshold=%lld ms",
-                            static_cast<long long>(kStallThresholdMs));
+        INFO("FREEZE_GUARD native watchdog started; stall threshold={} ms", kStallThresholdMs);
       } else {
         started.store(false, std::memory_order_release);
-        __android_log_print(ANDROID_LOG_ERROR, "Transparency",
-                            "FREEZE_GUARD pthread_create failed: errno=%d", result);
+        ERROR("FREEZE_GUARD pthread_create failed: errno={}", result);
         return;
       }
     }
@@ -133,17 +124,13 @@ void Arm(int session) {
   lastUnityUpdateMs.store(now, std::memory_order_release);
   armedAtMs.store(now, std::memory_order_release);
   armedSession.store(session, std::memory_order_release);
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "FREEZE_GUARD armed: session=%d timeout=%lld ms",
-                      session, static_cast<long long>(kStallThresholdMs));
+  INFO("FREEZE_GUARD armed: session={} timeout={} ms", session, kStallThresholdMs);
 }
 
 void Cancel(char const* source) {
   const int oldSession = armedSession.exchange(0, std::memory_order_acq_rel);
   if (oldSession != 0) {
-    __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                        "FREEZE_GUARD cancelled: source=%s session=%d",
-                        source, oldSession);
+    INFO("FREEZE_GUARD cancelled: source={} session={}", source, oldSession);
   }
 }
 

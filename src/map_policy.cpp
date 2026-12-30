@@ -1,11 +1,11 @@
 #include "map_policy.hpp"
+#include "logging.hpp"
 #include "playlist_whitelist.hpp"
 
 #include "songcore/SongCore.hpp"
 #include "metacore-bs/game.hpp"
 #include "beatsaber-hook/api.hpp"
 
-#include <android/log.h>
 #include <algorithm>
 #include <cctype>
 #include <string>
@@ -122,10 +122,8 @@ void OnSelected(SongCore::API::LevelSelect::LevelWasSelectedEventArgs const& eve
                                                         : Classification::Normal;
   }
 
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-      "MAP_POLICY select key=%s classification=%s details=%s override=%d",
-      selected.key.levelId.c_str(), StateName(selected.classification),
-      selected.detected.c_str(), overrideProtected);
+  INFO("MAP_POLICY select key={} classification={} details={} override={:d}",
+       selected.key.levelId, StateName(selected.classification), selected.detected, overrideProtected);
   Notify();
 }
 
@@ -142,15 +140,13 @@ void ApplyPlay(Classification c, std::string details, bool gameplayEnabled,
     // leaderboard uploaders. Automatically releases at GameplaySceneEnded.
     MetaCore::Game::DisableScoreSubmissionOnce(kModId);
   }
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-      "MAP_POLICY play classification=%s details=%s gameplaySetting=%d allowed=%d scoreBlock=%d whitelist=%d metaCoreBlock=%d metaCoreSeeThrough=%d",
-      StateName(c), playingDetails.c_str(), gameplayEnabled,
-      Allowed(c, playingWhitelisted), blockedThisPlay, playingWhitelisted,
-      MetaCore::Game::IsScoreSubmissionDisabled(),
-      MetaCore::Game::GetScoreSubmissionDisablers().contains(kModId));
+  INFO("MAP_POLICY play classification={} details={} gameplaySetting={:d} allowed={:d} "
+       "scoreBlock={:d} whitelist={:d} metaCoreBlock={:d} metaCoreSeeThrough={:d}",
+       StateName(c), playingDetails, gameplayEnabled, Allowed(c, playingWhitelisted),
+       blockedThisPlay, playingWhitelisted, MetaCore::Game::IsScoreSubmissionDisabled(),
+       MetaCore::Game::GetScoreSubmissionDisablers().contains(kModId));
   if (blockedThisPlay)
-    __android_log_print(ANDROID_LOG_WARN, "Transparency",
-                        "SCORE_BLOCK per-play MetaCore restriction enabled");
+    WARNING("SCORE_BLOCK per-play MetaCore restriction enabled");
   Notify();
 }
 } // namespace
@@ -163,16 +159,13 @@ void Initialize(bool enabled, void (*statusChanged)()) {
       [](SongCore::API::LevelSelect::LevelWasSelectedEventArgs const& event) {
         OnSelected(event);
       };
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "MAP_POLICY SongCore selection listener installed, override=%d",
-                      overrideProtected);
+  INFO("MAP_POLICY SongCore selection listener installed, override={:d}", overrideProtected);
 }
 
 void SetOverride(bool enabled) {
   // This is a menu-only setting. Live gameplay uses the snapshotted policy.
   overrideProtected = enabled;
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "MAP_POLICY override=%d", enabled);
+  INFO("MAP_POLICY override={:d}", enabled);
   Notify();
 }
 
@@ -187,9 +180,8 @@ void BeginGameplay(GlobalNamespace::BeatmapKey const& key, bool isCustom,
     ApplyPlay(selected.classification, selected.detected, gameplayEnabled,
               PlaylistWhitelist::ContainsLevelId(identity.levelId));
   } else {
-    __android_log_print(ANDROID_LOG_WARN, "Transparency",
-        "MAP_POLICY selected key missing/mismatch: launched=%s selected=%s; fail closed",
-        identity.levelId.c_str(), selected.valid ? selected.key.levelId.c_str() : "<none>");
+    WARNING("MAP_POLICY selected key missing/mismatch: launched={} selected={}; fail closed",
+            identity.levelId, selected.valid ? selected.key.levelId.c_str() : "<none>");
     ApplyPlay(Classification::Unknown, "unverified custom difficulty", gameplayEnabled,
               PlaylistWhitelist::ContainsLevelId(identity.levelId));
   }
@@ -210,9 +202,7 @@ bool BeginVerifiedBuiltinTutorial(bool gameplayEnabled) {
   // This resolves only the missing-key case for the actual Beat Saber tutorial.
   if (active && playing != Classification::Unknown) return false;
   ApplyPlay(Classification::Normal, "verified built-in tutorial", gameplayEnabled, false);
-  __android_log_print(ANDROID_LOG_INFO, "Transparency",
-                      "TUTORIAL_POLICY verified builtin controller; passthroughAllowed=%d",
-                      AllowsPassthrough());
+  INFO("TUTORIAL_POLICY verified builtin controller; passthroughAllowed={:d}", AllowsPassthrough());
   return true;
 }
 
